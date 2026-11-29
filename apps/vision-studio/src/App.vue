@@ -3,7 +3,8 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { engines, type Engine, type Command, type MonitorCommand, type WorkerEvent, type Stream,
   type Inference, type Backend, type Gpu, type KmBox, type DryRun } from './protocol'
-import { classIds, newProfile, migrateProfile, makeBackup, parseBackup, type Profile, type Preferences, type Backup } from './configuration'
+import { classIds, newProfile, migrateProfile, makeBackup, parseBackup, crosshairPresets, defaultCrosshair,
+  parseCrosshair, type Profile, type Preferences, type Backup, type CrosshairColor } from './configuration'
 
 const engineOptions = engines
 const holdDiagnostics = import.meta.env.VITE_KMBOX_HOLD_DIAGNOSTICS === '1'
@@ -27,8 +28,13 @@ const enabledClasses = ref(saved('vision-v11-enabled-classes', [...classIds]))
 const preferencesKey = 'vision-v13-settings'
 const preferences = saved<Preferences>(preferencesKey, {
   boxAddress: '', boxPort: '' as number | '', boxUuid: '', monitorPort: 12345,
-  engine: 'TensorRT' as Engine, model: '1013v26s_640.onnx', source: '', preview: 30,
+  engine: 'TensorRT' as Engine, model: '1013v26s_640.onnx', source: '', preview: 30, crosshair: defaultCrosshair(),
 })
+const crosshair = ref(loadCrosshair())
+function loadCrosshair() {
+  try { return parseCrosshair(preferences.crosshair) }
+  catch { return defaultCrosshair() }
+}
 const boxAddress = ref(preferences.boxAddress ?? '')
 const boxPort = ref<number | ''>(preferences.boxPort ?? '')
 const boxUuid = ref(preferences.boxUuid ?? '')
@@ -101,6 +107,11 @@ const inference = shallowRef<(Inference & { fps?: number }) | null>(null)
 const previewRate = ref(0)
 const preferredPreview = ref(previewRates.includes(preferences.preview) ? preferences.preview : 30)
 const previewImage = ref('')
+const crosshairSampling = ref<{ colorId: number; request: number | null } | null>(null)
+const crosshairSampleMessage = ref('')
+const crosshairSyncError = ref(false)
+let crosshairSampleId = 0
+let crosshairSync = Promise.resolve(true)
 const previewFrames = ref(0)
 const cudaChecking = ref(false)
 const cudaStatus = ref('')
@@ -122,6 +133,27 @@ let pendingRealStart: AbortController | null = null
 let profileSync: Promise<boolean> = Promise.resolve(true)
 
 const ready = computed(() => workerState.value === 'ready')
+const crosshairStatus = computed(() => {
+  const current = profiles.value.find(entry => entry.id === dryRun.value.profile_id) ?? profile.value
+  if (!crosshair.value.enabled || !current.useCrosshairCheck) return '未启用'
+  if (dryRun.value.crosshair_paused) return '未检测到（已暂停）'
+  if (dryRun.value.crosshair_found === true) return `已命中（${dryRun.value.crosshair_pixels ?? 0} px）`
+  if (dryRun.value.crosshair_found === false) return dryRun.value.active ? '未检测到（容错中）' : '未检测到'
+  return '等待检测结果'
+})
+const crosshairCommand = computed<Extract<Command, { cmd: 'crosshair' }>>(() => {
+  const settings = crosshair.value
+  function percent(value: number) {
+    return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 50
+  }
+  return {
+    cmd: 'crosshair', enabled: settings.enabled, mode: settings.mode,
+    center_pct: [percent(profile.value.referenceX), percent(profile.value.referenceY)],
+    radius_px: settings.radiusPx, min_pixels: settings.minPixels,
+    max_offset_px: settings.maxOffsetPx, grace_frames: settings.graceFrames,
+    colors: settings.colors.filter(color => color.enabled).map(color => [...color.rgb, color.tolerance]),
+  }
+})
 const workReady = computed(() => streamState.value === 'live' && !!activeEngine.value &&
   !!kmBox.value?.connected && kmBox.value.monitoring && !kmBox.value.halted)
 const xyStatus = computed(() => {
@@ -302,8 +334,72 @@ async function setPreview(fps: number) {
   previewImage.value = ''
   previewRate.value = fps
   const revision = ++previewRevision
-  const ok = await send({ cmd: 'preview', fps, preview: revision })
+  const ok = await send({ cmd: 'preview', fps, preview: revision, raw: !!crosshairSampling.value })
   if (!ok && revision === previewRevision) previewRate.value = previousRate
+}
+
+function crosshairNumber(event: Event, current: number, min: number, max: number) {
+  const input = event.target as HTMLInputElement
+  const value = Math.round(input.valueAsNumber)
+  const bounded = Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : current
+  input.value = String(bounded)
+  return bounded
+}
+
+function addCrosshairColor(preset: typeof crosshairPresets[number]) {
+  const colors = crosshair.value.colors
+  if (colors.length >= 8) return
+  const id = [1, 2, 3, 4, 5, 6, 7, 8].find(id => !colors.some(color => color.id === id))
+  if (id === undefined) return
+  colors.push({ ...preset, id, enabled: true, rgb: [...preset.rgb], tolerance: 45 })
+}
+
+function crosshairHex(rgb: CrosshairColor['rgb']) {
+  return '#' + rgb.map(channel => channel.toString(16).padStart(2, '0')).join('')
+}
+
+function editCrosshairColor(color: CrosshairColor, event: Event) {
+  const hex = (event.target as HTMLInputElement).value
+  color.rgb = [1, 3, 5].map(offset => parseInt(hex.slice(offset, offset + 2), 16)) as CrosshairColor['rgb']
+}
+
+async function startCrosshairSample(color: CrosshairColor) {
+  if (!ready.value || streamState.value !== 'live') {
+    crosshairSampleMessage.value = '连接设备 A 的 NDI 视频后即可取色。'
+    return
+  }
+  crosshairSampleMessage.value = ''
+  crosshairSampling.value = { colorId: color.id, request: null }
+  page.value = '总览'
+  await setPreview(previewRate.value || preferredPreview.value)
+  if (!previewRate.value && crosshairSampling.value) finishCrosshairSample('无法开启 NDI 预览，请重试。')
+}
+
+function finishCrosshairSample(message: string, returnToSettings = true) {
+  crosshairSampling.value = null
+  crosshairSampleMessage.value = message
+  if (previewRate.value && ready.value) void setPreview(previewRate.value)
+  if (returnToSettings) page.value = '目标识别'
+}
+
+async function sampleFromPreview(event: MouseEvent) {
+  const sampling = crosshairSampling.value
+  const image = (event.currentTarget as HTMLButtonElement).querySelector('img')
+  if (!sampling || sampling.request !== null || !image?.naturalWidth || !image.naturalHeight) return
+  const bounds = image.getBoundingClientRect()
+  const scale = Math.min(bounds.width / image.naturalWidth, bounds.height / image.naturalHeight)
+  if (!scale) return
+  const width = image.naturalWidth * scale, height = image.naturalHeight * scale
+  const x = event.detail === 0 ? 0.5 : (event.clientX - bounds.left - (bounds.width - width) / 2) / width
+  const y = event.detail === 0 ? 0.5 : (event.clientY - bounds.top - (bounds.height - height) / 2) / height
+  if (x < 0 || x > 1 || y < 0 || y > 1) {
+    crosshairSampleMessage.value = '请点击视频画面以内取色。'
+    return
+  }
+  sampling.request = ++crosshairSampleId
+  crosshairSampleMessage.value = '正在读取原始 NDI 像素…'
+  if (!(await send({ cmd: 'sample_pixel', sample: sampling.request, x_norm: x, y_norm: y })) &&
+      crosshairSampling.value === sampling) finishCrosshairSample('取色失败，请重试。')
 }
 
 async function checkCuda() {
@@ -488,6 +584,7 @@ function profilePayload(entries: Profile[], classes: number[]) {
     dead_zone_px: entry.deadZonePx, smooth_half_life_ms: entry.smoothHalfLifeMs,
     switch_confirm_frames: entry.switchConfirmFrames,
     lost_wait_ms: entry.lostWaitMs, dynamic_range_percent: entry.dynamicRange, mask_axes: entry.maskAxes,
+    use_crosshair_check: entry.useCrosshairCheck,
     per_class: Object.fromEntries(Object.entries(entry.classRules).map(([id, rule]) => [id, {
       threshold: (rule.threshold === '' ? entry.confidence : rule.threshold) / 100,
       priority: rule.priority, anchor: rule.anchor,
@@ -524,6 +621,7 @@ function snapshotConfiguration(): Backup {
   return makeBackup(profiles.value, enabledClasses.value, selection.value, {
     boxAddress: boxAddress.value, boxPort: boxPort.value, boxUuid: boxUuid.value, monitorPort: monitorPort.value,
     engine: requestedEngine.value, model: selectedModel.value, source: preferredSource.value, preview: preferredPreview.value,
+    crosshair: crosshair.value,
   })
 }
 
@@ -568,6 +666,7 @@ async function applyConfiguration(serialized: string) {
   selectedModel.value = next.model
   preferredSource.value = next.source
   preferredPreview.value = next.preview
+  crosshair.value = next.crosshair
   await nextTick()
   if (ready.value && !(await syncProfiles())) throw new Error(profileError.value)
 }
@@ -697,6 +796,7 @@ function readEvent(message: WorkerEvent) {
     }
     case 'worker_exit':
       workerState.value = 'failed'
+      if (crosshairSampling.value) finishCrosshairSample('推理进程已退出，无法取色。')
       workerError.value = '推理进程已退出。请查看日志后重启进程。'
       loadingModel.value = discovering.value = cudaChecking.value = false
       activeEngine.value = ''
@@ -780,7 +880,10 @@ function readEvent(message: WorkerEvent) {
       if (message.preview !== previewRevision) break
       previewRate.value = message.fps
       previewFrames.value = message.frames
-      if (message.error) addLog(message.error, 'error')
+      if (message.error) {
+        addLog(message.error, 'error')
+        if (crosshairSampling.value) finishCrosshairSample(message.error)
+      }
       addLog(message.fps ? `预览开启 · 上限 ${message.fps} FPS` : '预览关闭')
       break
     case 'preview':
@@ -826,6 +929,15 @@ function readEvent(message: WorkerEvent) {
       addLog(`KMBox #${message.id} · 锁定 ${message.target} · 类别 ${message.class} · dx/dy (${message.dx}, ${message.dy}) · ${message.status} · 队列 ${format(message.queue_ms, 2)} ms · 交换 ${message.exchange_ms} ms · 收帧到结果 ${message.receiver_ms} ms`,
         message.status === 'acknowledged' ? 'info' : 'error')
       break
+    case 'crosshair_sample': {
+      const sampling = crosshairSampling.value
+      if (!sampling || sampling.request !== message.sample) break
+      const color = crosshair.value.colors.find(item => item.id === sampling.colorId)
+      if (color && message.rgb && !message.error) color.rgb = message.rgb
+      finishCrosshairSample(message.error ?? (color && message.rgb
+        ? `已取色 RGB ${message.rgb.join('、')}` : '取色失败，请重试。'))
+      break
+    }
     case 'dry_run': {
       const previous = dryRun.value
       dryRun.value = message
@@ -894,14 +1006,27 @@ watch(selection, (id) => {
   pendingRealStart?.abort()
   localStorage.setItem('vision-v17-selection', JSON.stringify(id))
 })
-watch(page, (current) => { if (current !== '鼠标控制') pendingRealStart?.abort() })
+watch(page, (current) => {
+  if (current !== '鼠标控制') pendingRealStart?.abort()
+  if (current !== '总览' && crosshairSampling.value) finishCrosshairSample('', false)
+})
+watch(streamState, (state) => {
+  if (state !== 'live' && crosshairSampling.value) finishCrosshairSample('当前无可用 NDI 视频帧')
+})
+watch([ready, () => JSON.stringify(crosshairCommand.value)], ([online]) => {
+  if (!online) return
+  const command = crosshairCommand.value
+  crosshairSync = crosshairSync.then(async () => {
+    const ok = await send(command)
+    crosshairSyncError.value = !ok
+    return ok
+  })
+})
 watch(startOnOpen, (enabled) => localStorage.setItem('vision-start-on-open', JSON.stringify(enabled)))
 
-watch([boxAddress, boxPort, boxUuid, monitorPort, requestedEngine, selectedModel, preferredSource, preferredPreview], () => {
-  localStorage.setItem(preferencesKey, JSON.stringify({ boxAddress: boxAddress.value, boxPort: boxPort.value,
-    boxUuid: boxUuid.value, monitorPort: monitorPort.value, engine: requestedEngine.value, model: selectedModel.value,
-    source: preferredSource.value, preview: preferredPreview.value }))
-})
+watch([boxAddress, boxPort, boxUuid, monitorPort, requestedEngine, selectedModel, preferredSource, preferredPreview, crosshair], () => {
+  localStorage.setItem(preferencesKey, JSON.stringify(snapshotConfiguration().preferences))
+}, { deep: true })
 watch(preferredPreview, (fps) => { if (previewRate.value) void setPreview(fps) })
 
 onMounted(() => { void launch() })
@@ -971,8 +1096,17 @@ onUnmounted(() => { pendingRealStart?.abort() })
               <option v-for="rate in previewRates" :key="rate" :value="rate">{{ rate }} FPS</option>
             </select>
           </div>
+          <div v-if="crosshairSampling" class="button-group">
+            <p class="status" role="status">{{ crosshairSampleMessage || '点击 NDI 画面中的准星像素。' }}</p>
+            <button type="button" class="button" @click="finishCrosshairSample('')">取消取色</button>
+          </div>
           <div class="video-surface">
-            <img v-if="previewImage" :src="previewImage" alt="当前 NDI 推理预览" />
+            <button v-if="previewImage && crosshairSampling" class="color-sample-surface" type="button"
+              :disabled="crosshairSampling.request !== null" aria-label="从 NDI 画面取色，键盘激活时取画面中心"
+              @click="sampleFromPreview">
+              <img :src="previewImage" alt="原始 NDI 画面预览" />
+            </button>
+            <img v-else-if="previewImage" :src="previewImage" alt="当前 NDI 推理预览" />
             <p v-else>{{ previewRate ? '等待预览画面' : '预览已关闭' }}</p>
           </div>
           <dl class="video-metrics">
@@ -997,6 +1131,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
             <p v-if="dryRun.mode !== 'real' && dryRun.armed" class="status">当前在只读测试中，候选位移不会移动鼠标。</p>
             <p class="status" :class="{ fault: dryRun.state === 'Fault' }">{{ stateNames[dryRun.state] }} · {{ dryRun.reason }}</p>
             <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
+            <p class="status">准星 · {{ crosshairStatus }}</p>
             <div class="readout">{{ candidate ? candidate.relative.join(' , ') : '—' }}</div>
             <p class="status">{{ dryRun.profile_name || '等待启用方案的热键' }} · {{ dryRun.mode === 'real' ? '计算位移' : '只读候选位移' }} dx / dy</p>
             <p v-if="dryRun.hold_confirmed" class="status">设备 A 持键确认有效</p>
@@ -1178,12 +1313,53 @@ onUnmounted(() => { pendingRealStart?.abort() })
           <p v-else-if="profile.mode === 'hold'" class="status">按住已选物理按键触发跟随，松开即停止。</p>
           <label v-if="!holdDiagnostics && profile.mode === 'hold'" class="key-chip"><input v-model="profile.maskAxes" type="checkbox" />真实跟随时屏蔽物理 X/Y 移动</label>
           <p v-if="!holdDiagnostics && profile.mode === 'hold'" class="status">{{ profile.maskAxes ? '已开启物理 X/Y 屏蔽：按住热键期间设备 A 只响应 AI 位移，松手自动恢复。' : '未屏蔽物理 X/Y：按住热键期间手移鼠标与 AI 位移将叠加生效。' }}</p>
+          <label class="key-chip"><input v-model="profile.useCrosshairCheck" type="checkbox" />启用准星检测（画面无准星时暂停跟随）</label>
           <label v-if="!holdDiagnostics && profile.mode === 'hold'" class="key-chip"><input v-model="profile.eventPreview" type="checkbox" />Dry Run 按事件保持候选</label>
           <p v-if="!holdDiagnostics && profile.mode === 'hold' && profile.eventPreview" class="status">启动后条件就绪即等待热键，松键后继续等待下一次按下。若松键报文丢失，点击「停止跟随」。</p>
         </section>
       </div>
 
       <div v-else-if="page === '目标识别'" class="settings-grid">
+        <section class="card crosshair-settings">
+          <h2>准星颜色检测</h2>
+          <label class="key-chip"><input v-model="crosshair.enabled" type="checkbox" />全局开启准星检测</label>
+          <p class="status">检测 {{ profile.name }} 的预设准星位置。暂停跟随需在该热键方案中启用准星检测。</p>
+          <label>检测模式
+            <select v-model="crosshair.mode">
+              <option value="gate">仅门控</option>
+              <option value="dynamic">门控 + 动态中心</option>
+            </select>
+          </label>
+          <div class="form-fields">
+            <label>搜索半径（px）<input type="number" min="1" max="120" :value="crosshair.radiusPx"
+              @change="crosshair.radiusPx = crosshairNumber($event, crosshair.radiusPx, 1, 120)" /></label>
+            <label>最小命中像素<input type="number" min="1" max="500" :value="crosshair.minPixels"
+              @change="crosshair.minPixels = crosshairNumber($event, crosshair.minPixels, 1, 500)" /></label>
+            <label v-if="crosshair.mode === 'dynamic'">最大漂移（px）<input type="number" min="1" max="40" :value="crosshair.maxOffsetPx"
+              @change="crosshair.maxOffsetPx = crosshairNumber($event, crosshair.maxOffsetPx, 1, 40)" /></label>
+            <label>抗闪烁容错帧数<input type="number" min="0" max="6" :value="crosshair.graceFrames"
+              @change="crosshair.graceFrames = crosshairNumber($event, crosshair.graceFrames, 0, 6)" /></label>
+          </div>
+          <div class="button-group" aria-label="添加准星颜色预设">
+            <button v-for="preset in crosshairPresets" :key="preset.name" type="button" class="button"
+              :disabled="crosshair.colors.length >= 8" @click="addCrosshairColor(preset)">添加{{ preset.name }}</button>
+          </div>
+          <div v-for="color in crosshair.colors" :key="color.id" class="crosshair-color">
+            <label class="key-chip"><input v-model="color.enabled" type="checkbox" />启用{{ color.name }}</label>
+            <label class="crosshair-swatch">
+              <input type="color" :value="crosshairHex(color.rgb)" :aria-label="'编辑' + color.name + '颜色'"
+                @input="editCrosshairColor(color, $event)" />RGB {{ color.rgb.join(' / ') }}
+            </label>
+            <label>容差<input type="number" min="0" max="150" :value="color.tolerance"
+              @change="color.tolerance = crosshairNumber($event, color.tolerance, 0, 150)" /></label>
+            <button type="button" class="button" @click="startCrosshairSample(color)">从 NDI 预览取色</button>
+            <button type="button" class="button" :aria-label="'删除' + color.name + '颜色'"
+              @click="crosshair.colors = crosshair.colors.filter(item => item.id !== color.id)">删除</button>
+          </div>
+          <p v-if="!crosshair.colors.some(color => color.enabled)" class="status">启用至少一种颜色后才能命中。</p>
+          <p v-if="crosshairSampleMessage" class="status" role="status">{{ crosshairSampleMessage }}</p>
+          <p v-if="crosshairSyncError" class="status fault" role="alert">准星检测设置同步失败，详情见运行日志。</p>
+        </section>
         <section class="card">
           <h2>启用的 YOLO 类别</h2>
           <div class="key-list">
@@ -1256,6 +1432,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
       <div v-else-if="page === '鼠标控制'" class="settings-grid">
         <section class="card">
           <h2>跟随控制</h2>
+          <p class="status">准星 · {{ crosshairStatus }}</p>
           <label>运行模式
             <select v-model="controlMode">
               <option value="dry_run">只读测试（不会移动鼠标）</option>

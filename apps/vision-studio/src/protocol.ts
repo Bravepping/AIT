@@ -5,7 +5,10 @@ export type Command =
   | { cmd: 'discover' | 'cuda_check' }
   | { cmd: 'stream'; source: number; name: string; url: string }
   | { cmd: 'model'; model: number; provider: Engine; filename?: string }
-  | { cmd: 'preview'; fps: number; preview: number }
+  | { cmd: 'preview'; fps: number; preview: number; raw?: boolean }
+  | { cmd: 'crosshair'; enabled: boolean; center_pct: [number, number]; radius_px: number; min_pixels: number;
+      mode: 'gate' | 'dynamic'; max_offset_px: number; grace_frames: number; colors: [number, number, number, number][] }
+  | { cmd: 'sample_pixel'; sample: number; x_norm: number; y_norm: number }
 
 export type MonitorCommand =
   | { cmd: 'connect'; ip: string; port: number; uuid: string }
@@ -82,6 +85,9 @@ export type DryRun = {
   mode: 'dry_run' | 'real'; real_control_available: boolean
   scheduled?: number; expired?: number
   queue_ms?: number | null
+  crosshair_found?: boolean | null
+  crosshair_pixels?: number | null
+  crosshair_paused?: boolean
   hold_confirmed?: boolean
   event_hold_age_ms?: number | null
   observation?: {
@@ -120,6 +126,7 @@ export type WorkerEvent =
   | { kind: 'kmbox_exit'; recovery_pending?: boolean }
   | { kind: 'preview_state'; fps: number; preview: number; frames: number; error?: string }
   | { kind: 'preview'; source: number; preview: number; image: string }
+  | { kind: 'crosshair_sample'; sample: number; rgb?: [number, number, number]; x?: number; y?: number; error?: string }
   | { kind: 'stream_state'; state: 'lost' | 'resumed' | 'live'; source: number; gap_ms: number }
   | { kind: 'sources'; sources: [string, string][]; error?: string }
   | { kind: 'model'; model: number; error?: string; phase?: 'load' | 'inference'; requested?: Engine; provider?: Engine; metadata?: string; backend?: Backend }

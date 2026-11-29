@@ -7,7 +7,7 @@ mod movement;
 mod tracking;
 mod validation;
 
-use control::{AutomationController, Profile};
+use control::{AutomationController, CrosshairConfig, Profile};
 use movement::{MonitorWriter, RuntimeDriver};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,7 +40,9 @@ enum WorkerCommand {
     Discover,
     Stream { source: u32, name: String, url: String },
     Model { model: u32, provider: Provider, filename: Option<String> },
-    Preview { fps: u8, preview: u32 },
+    Preview { fps: u8, preview: u32, #[serde(default)] raw: bool },
+    Crosshair { #[serde(flatten)] config: CrosshairConfig },
+    SamplePixel { sample: u32, x_norm: f64, y_norm: f64 },
     CudaCheck,
 }
 
@@ -295,7 +297,14 @@ fn send_worker(state: State<WorkerState>, dry_run: State<DryRunState>, command: 
         _ => {}
     }
     let worker = slot.as_mut().ok_or("推理进程尚未启动")?;
-    let mut payload = serde_json::to_value(command).map_err(|error| error.to_string())?;
+    let mut payload = serde_json::to_value(&command).map_err(|error| error.to_string())?;
+    if let WorkerCommand::Crosshair { config } = command {
+        config.validate()?;
+        let mut gate = dry_run.gate.lock().map_err(|error| error.to_string())?;
+        let (revision, update) = gate.configure_crosshair(config);
+        dry_run.event(update);
+        payload["revision"] = json!(revision);
+    }
     if payload["cmd"] == "model" {
         let filename = payload.get("filename").and_then(Value::as_str).unwrap_or(MODEL_NAME);
         let root = worker.model_path.parent().ok_or("未定位模型目录")?;

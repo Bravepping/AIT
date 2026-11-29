@@ -2,6 +2,37 @@ import { engines, type Engine } from './protocol'
 
 export const classIds = [0, 1, 2, 3, 4, 5, 6]
 
+export type CrosshairColor = {
+  id: number
+  name: string
+  enabled: boolean
+  rgb: [number, number, number]
+  tolerance: number
+}
+
+export type CrosshairSettings = {
+  enabled: boolean
+  mode: 'gate' | 'dynamic'
+  radiusPx: number
+  minPixels: number
+  maxOffsetPx: number
+  graceFrames: number
+  colors: CrosshairColor[]
+}
+
+export const crosshairPresets = [
+  { name: '白', rgb: [255, 255, 255] },
+  { name: '红', rgb: [255, 0, 0] },
+  { name: '绿', rgb: [0, 255, 0] },
+  { name: '青', rgb: [0, 255, 255] },
+  { name: '黄', rgb: [255, 255, 0] },
+] satisfies { name: string; rgb: CrosshairColor['rgb'] }[]
+
+export const defaultCrosshair = (): CrosshairSettings => ({
+  enabled: true, mode: 'gate', radiusPx: 35, minPixels: 4, maxOffsetPx: 12, graceFrames: 2,
+  colors: [{ id: 1, name: '白', enabled: true, rgb: [255, 255, 255], tolerance: 45 }],
+})
+
 export type Profile = {
   id: number; name: string; mask: number; mode: 'hold' | 'toggle'; scope: 'all' | 'single' | 'custom';
   single: number; classes: number[]; priority: 'closest' | 'confidence' | 'largest';
@@ -21,6 +52,7 @@ export type Profile = {
   lostWaitMs: number
   dynamicRange?: number
   maskAxes: boolean
+  useCrosshairCheck: boolean
   motion: { algorithm: 'p' | 'pd'; derivativeMs: [number, number]; predictionMs: number; slowRadiusPx: number; adaptive: boolean;
     acquisitionGain: number; transitionPx: number }
 }
@@ -35,6 +67,7 @@ export const newProfile = (id: number): Profile => ({
   referenceX: 50, referenceY: 50,
   lostWaitMs: 120,
   maskAxes: true,
+  useCrosshairCheck: false,
   motion: { algorithm: 'pd', derivativeMs: [16, 16], predictionMs: 0, slowRadiusPx: 40, adaptive: true,
     acquisitionGain: 2.5, transitionPx: 24 },
 })
@@ -42,6 +75,7 @@ export const newProfile = (id: number): Profile => ({
 export type Preferences = {
   boxAddress: string; boxPort: number | ''; boxUuid: string; monitorPort: number
   engine: Engine; model: string; source: string; preview: number
+  crosshair: CrosshairSettings
 }
 
 export type Backup = {
@@ -52,7 +86,7 @@ export type Backup = {
 export function migrateProfile(entry: Profile): Profile {
   const defaults = newProfile(entry.id)
   return { ...defaults, ...entry, lostWaitMs: entry.lostWaitMs ?? 0,
-    maskAxes: entry.maskAxes ?? true,
+    maskAxes: entry.maskAxes ?? true, useCrosshairCheck: entry.useCrosshairCheck ?? false,
     motion: { ...defaults.motion, ...entry.motion },
     classRules: { ...defaults.classRules, ...entry.classRules },
     maxStep: Math.min(24, Math.max(1, Number(entry.maxStep) || 24)) }
@@ -76,6 +110,29 @@ function pair(value: unknown, item: (n: unknown) => boolean): boolean {
 }
 
 function finite(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) }
+
+export function parseCrosshair(value: unknown): CrosshairSettings {
+  if (value === undefined) return defaultCrosshair()
+  const settings = object(value)
+  const { enabled, mode, radiusPx, minPixels, maxOffsetPx, graceFrames, colors } = settings
+  if (typeof enabled !== 'boolean' || (mode !== 'gate' && mode !== 'dynamic') ||
+    !integer(radiusPx, 1, 120) || !integer(minPixels, 1, 500) ||
+    !integer(maxOffsetPx, 1, 40) || !integer(graceFrames, 0, 6) ||
+    !Array.isArray(colors) || colors.length > 8) throw new Error('准星检测设置格式有误')
+  const ids = new Set<number>()
+  const validated = colors.map((value): CrosshairColor => {
+    const color = object(value)
+    const { id, name, enabled, rgb, tolerance } = color
+    if (!integer(id, 1, 0xffffffff) || ids.has(id) || typeof name !== 'string' || !name.trim() ||
+      name.length > 36 || typeof enabled !== 'boolean' || !integer(tolerance, 0, 150) ||
+      !Array.isArray(rgb) || rgb.length !== 3 || !rgb.every(channel => integer(channel, 0, 255))) {
+      throw new Error('准星颜色格式有误或编号重复')
+    }
+    ids.add(id)
+    return { id, name, enabled, rgb: [rgb[0], rgb[1], rgb[2]], tolerance }
+  })
+  return { enabled, mode, radiusPx, minPixels, maxOffsetPx, graceFrames, colors: validated }
+}
 
 export function parseBackup(serialized: string): Backup {
   if (serialized.length > 1024 * 1024) throw new Error('配置文件超出 1 MB')
@@ -103,7 +160,7 @@ export function parseBackup(serialized: string): Backup {
       !pair(migrated.trackingGain, finite) || !pair(migrated.motion.derivativeMs, finite) ||
       !['p', 'pd'].includes(migrated.motion.algorithm) || typeof migrated.motion.adaptive !== 'boolean' ||
       [migrated.invertX, migrated.invertY].some((v) => typeof v !== 'boolean') ||
-      typeof migrated.maskAxes !== 'boolean' ||
+      typeof migrated.maskAxes !== 'boolean' || typeof migrated.useCrosshairCheck !== 'boolean' ||
       (migrated.eventPreview !== undefined && typeof migrated.eventPreview !== 'boolean') ||
       (migrated.dynamicRange !== undefined && !finite(migrated.dynamicRange)) ||
       (migrated.deadZoneAxes !== undefined && !pair(migrated.deadZoneAxes, finite))) throw new Error('方案参数格式有误')
@@ -131,5 +188,5 @@ export function parseBackup(serialized: string): Backup {
   const { boxAddress, boxPort, boxUuid, monitorPort, engine, model, source } = p as Preferences
   return makeBackup(profiles, [...new Set(data.enabledClasses as number[])],
     integer(data.selection, 1, 0xffffffff) && ids.has(data.selection) ? data.selection : profiles[0]!.id,
-    { boxAddress, boxPort, boxUuid, monitorPort, engine, model, source, preview: Number(p.preview) })
+    { boxAddress, boxPort, boxUuid, monitorPort, engine, model, source, preview: Number(p.preview), crosshair: parseCrosshair(p.crosshair) })
 }

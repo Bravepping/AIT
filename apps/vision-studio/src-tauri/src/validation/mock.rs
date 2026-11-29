@@ -279,18 +279,19 @@ fn diagnostics_rejects_heartbeat_and_requires_manual_rearm() {
 
 #[cfg(test)]
 fn real_gate(mask: u8, classes: Value) -> AutomationController<MockKmBox> {
-    real_gate_with(mask, classes, 120, true, 2)
+    real_gate_with(mask, classes, 120, true, 2, false)
 }
 
 #[cfg(test)]
-fn real_gate_with(mask: u8, classes: Value, max_speed: u16, mask_axes: bool, switch_confirm: u8) -> AutomationController<MockKmBox> {
+fn real_gate_with(mask: u8, classes: Value, max_speed: u16, mask_axes: bool, switch_confirm: u8,
+    use_crosshair_check: bool) -> AutomationController<MockKmBox> {
     let mut gate = setup(MockKmBox::default()).unwrap();
     gate.request_device("1234ABCD");
     gate.request_named_stream(1, "test-source".into());
     gate.worker(&json!({"kind":"stream_state","state":"live","source":1,"frame_at":now_ms()}));
     let profile = json!({"mask":mask,"enabled_classes":[1,2],"classes":classes,"event_preview":true,
         "max_speed":max_speed,"acceleration":4000,"mask_axes":mask_axes,"switch_confirm_frames":switch_confirm,
-        "range_percent":100.0,
+        "range_percent":100.0,"use_crosshair_check":use_crosshair_check,
         "calibration_site":{"source":"test-source","device":"1234ABCD","desktop":[2560,1440],"crop":[640,640],"observed":[10,10]}});
     gate.configure(vec![serde_json::from_value(profile).unwrap()]).unwrap();
     gate
@@ -315,7 +316,7 @@ fn real_tracking_requires_valid_profile_and_allows_custom_hotkeys_and_classes() 
         gate.buttons(&physical_input(0, 1));
         assert!(gate.arm_real(id).is_err());
     }
-    let mut custom = real_gate_with(2, json!([1, 2]), 480, false, 1);
+    let mut custom = real_gate_with(2, json!([1, 2]), 480, false, 1, false);
     send_frame(&mut custom, 1, &FIRST);
     custom.buttons(&physical_input(0, 1));
     assert_eq!(custom.arm_real(1).unwrap()["mode"], "real");
@@ -477,7 +478,7 @@ fn real_tracking_holds_stationary_while_link_is_alive_and_faults_on_link_loss() 
 
 #[test]
 fn real_tracking_stands_by_without_target_and_resumes_across_losses_and_uncapped_speed() {
-    let mut gate = real_gate_with(8, json!([1, 2]), 480, false, 1);
+    let mut gate = real_gate_with(8, json!([1, 2]), 480, false, 1, false);
     send_frame(&mut gate, 1, &FIRST);
     gate.buttons(&physical_input(0, 1));
     assert_eq!(gate.arm_real(1).unwrap()["mode"], "real");
@@ -518,6 +519,115 @@ fn real_tracking_stands_by_without_target_and_resumes_across_losses_and_uncapped
     let released = gate.buttons(&physical_input(1, 4)).unwrap();
     assert_eq!(released["state"], "Stopped");
     assert_eq!(gate.tick().unwrap()["state"], "Armed");
+}
+
+#[cfg(test)]
+fn crosshair_config(enabled: bool, grace: u8, mode: &str) -> crate::control::CrosshairConfig {
+    serde_json::from_value(json!({"enabled":enabled,"center_pct":[50,50],"radius_px":35,"min_pixels":4,
+        "mode":mode,"max_offset_px":12,"grace_frames":grace,"colors":[[255,255,255,45]]})).unwrap()
+}
+
+#[cfg(test)]
+fn start_crosshair_gate(use_check: bool, enabled: bool, grace: u8, mode: &str)
+    -> (AutomationController<MockKmBox>, u64)
+{
+    let mut gate = real_gate_with(3, json!([1]), 120, true, 1, use_check);
+    let (revision, _) = gate.configure_crosshair(crosshair_config(enabled, grace, mode));
+    send_frame(&mut gate, 1, &FIRST);
+    gate.buttons(&physical_input(0, 1));
+    assert!(gate.arm_real(1).is_ok());
+    gate.buttons(&physical_input(3, 2));
+    (gate, revision)
+}
+
+#[cfg(test)]
+fn crosshair_frame(gate: &mut AutomationController<MockKmBox>, sequence: u64, revision: u64,
+    found: bool, center: Option<[f64; 2]>)
+{
+    gate.worker(&json!({"kind":"ndi_health","source":1,"frame_at":now_ms()}));
+    let mut frame = fixture_frame(sequence, &FIRST);
+    frame["crosshair"] = json!({"revision":revision,"found":found,"pixels":if found { 4 } else { 0 },"center":center});
+    gate.worker(&frame);
+}
+
+#[test]
+fn crosshair_gate_requires_both_switches() {
+    for (use_check, enabled) in [(false, true), (true, false)] {
+        let (mut gate, _) = start_crosshair_gate(use_check, enabled, 0, "gate");
+        send_frame(&mut gate, 2, &FIRST);
+        assert_eq!(gate.snapshot()["state"], "Running");
+        assert!(gate.movement.has_pending());
+    }
+}
+
+#[test]
+fn crosshair_gate_pauses_after_grace_recovers_and_stops_on_release() {
+    let (mut gate, revision) = start_crosshair_gate(true, true, 1, "gate");
+    crosshair_frame(&mut gate, 2, revision, true, None);
+    assert!(gate.movement.has_pending());
+    crosshair_frame(&mut gate, 3, revision, false, None);
+    assert_eq!(gate.snapshot()["state"], "Running");
+    crosshair_frame(&mut gate, 3, revision, false, None);
+    assert_eq!(gate.snapshot()["state"], "Running");
+    crosshair_frame(&mut gate, 4, revision, false, None);
+    let paused = gate.snapshot();
+    assert_eq!(paused["state"], "Armed");
+    assert_eq!(paused["crosshair_paused"], true);
+    assert_eq!(paused["crosshair_found"], false);
+    assert_eq!(paused["crosshair_pixels"], 0);
+    assert!(paused["candidate"].is_null() && !gate.movement.has_pending());
+    assert!(gate.movement.driver.axes_taken());
+    gate.tick();
+    assert!(gate.movement.driver.sent.is_empty());
+
+    crosshair_frame(&mut gate, 5, revision, true, None);
+    assert_eq!(gate.snapshot()["state"], "Running");
+    assert!(gate.movement.has_pending());
+    gate.tick();
+    assert!(!gate.movement.driver.sent.is_empty());
+
+    send_frame(&mut gate, 6, &FIRST);
+    assert_eq!(gate.snapshot()["crosshair_paused"], true);
+    assert!(gate.movement.driver.axes_taken());
+    gate.buttons(&physical_input(2, 3));
+    assert_eq!(gate.snapshot()["state"], "Stopped");
+    assert!(!gate.movement.driver.axes_taken() && !gate.movement.has_pending());
+}
+
+#[test]
+fn crosshair_pause_keeps_disconnection_protections_active() {
+    for event in [
+        json!({"kind":"stream_state","source":1,"state":"lost"}),
+        json!({"connected":false,"monitoring":false}),
+    ] {
+        let (mut gate, _) = start_crosshair_gate(true, true, 0, "gate");
+        send_frame(&mut gate, 2, &FIRST);
+        assert_eq!(gate.snapshot()["crosshair_paused"], true);
+        let update = if event["kind"] == "stream_state" { gate.worker(&event) } else { gate.buttons(&event) };
+        let stopped = update.unwrap();
+        assert_eq!(stopped["state"], "Fault");
+        assert_eq!(stopped["crosshair_paused"], false);
+        assert!(stopped["candidate"].is_null() && !gate.movement.driver.axes_taken());
+    }
+}
+
+#[test]
+fn crosshair_rejects_stale_settings_and_limits_dynamic_reference() {
+    let (mut gate, old_revision) = start_crosshair_gate(true, true, 2, "gate");
+    crosshair_frame(&mut gate, 2, old_revision, true, Some([340.0, 320.0]));
+    assert_eq!(gate.snapshot()["candidate"]["reference"], json!([320.0, 320.0]));
+
+    let (revision, update) = gate.configure_crosshair(crosshair_config(true, 2, "dynamic"));
+    assert_eq!(update["crosshair_paused"], true);
+    assert!(!gate.movement.has_pending());
+    crosshair_frame(&mut gate, 3, old_revision, true, Some([340.0, 320.0]));
+    assert_eq!(gate.snapshot()["crosshair_paused"], true);
+    crosshair_frame(&mut gate, 4, revision, true, Some([340.0, 320.0]));
+    assert_eq!(gate.snapshot()["candidate"]["reference"], json!([332.0, 320.0]));
+    crosshair_frame(&mut gate, 5, revision, true, Some([324.0, 325.0]));
+    assert_eq!(gate.snapshot()["candidate"]["reference"], json!([324.0, 325.0]));
+    crosshair_frame(&mut gate, 6, revision, true, Some([900.0, 320.0]));
+    assert_eq!(gate.snapshot()["candidate"]["reference"], json!([320.0, 320.0]));
 }
 
 #[test]

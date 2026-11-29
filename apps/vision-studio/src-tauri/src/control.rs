@@ -59,6 +59,8 @@ pub struct Profile {
     dynamic_range_percent: Option<f64>,
     #[serde(default = "default_mask_axes")]
     mask_axes: bool,
+    #[serde(default)]
+    use_crosshair_check: bool,
 }
 
 #[derive(Deserialize)]
@@ -88,11 +90,16 @@ impl Default for Profile {
             switch_confirm_frames: 2, per_class: BTreeMap::new(), dead_zone_axes: None,
             max_speed: 480, acceleration: 4000, tracking_gain: [0.35, 0.35], calibration_site: None,
             motion: MotionConfig::default(), lost_wait_ms: 0, dynamic_range_percent: None, mask_axes: true,
+            use_crosshair_check: false,
         }
     }
 }
 
 impl Profile {
+    fn reference_pct(&self) -> [f64; 2] {
+        [self.reference_x.unwrap_or(50.0), self.reference_y.unwrap_or(50.0)]
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.id == 0 || self.name.trim().is_empty() || self.name.chars().count() > 36 {
             return Err("请输入有效的热键方案名称".into());
@@ -184,6 +191,113 @@ struct Frame {
     width: u32,
     height: u32,
     boxes: Vec<[f64; 6]>,
+    crosshair: Option<CrosshairObservation>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CrosshairMode {
+    Gate,
+    Dynamic,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct CrosshairConfig {
+    enabled: bool,
+    center_pct: [f64; 2],
+    radius_px: u32,
+    min_pixels: u32,
+    mode: CrosshairMode,
+    max_offset_px: f64,
+    grace_frames: u8,
+    colors: Vec<[u8; 4]>,
+}
+
+impl CrosshairConfig {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !self.center_pct.iter().all(|value| (0.0..=100.0).contains(value))
+            || !(1..=120).contains(&self.radius_px) || !(1..=500).contains(&self.min_pixels)
+            || !(1.0..=40.0).contains(&self.max_offset_px) || self.grace_frames > 6
+            || self.colors.len() > 8 || self.colors.iter().any(|color| color[3] > 150)
+        {
+            return Err("准星检测参数超出范围".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct CrosshairObservation {
+    #[serde(default)]
+    revision: u64,
+    found: bool,
+    pixels: u32,
+    center: Option<[f64; 2]>,
+}
+
+#[derive(Default)]
+struct CrosshairGate {
+    config: Option<CrosshairConfig>,
+    revision: u64,
+    miss_streak: u8,
+    sequence: Option<u64>,
+}
+
+impl CrosshairGate {
+    fn reset(&mut self) {
+        self.miss_streak = 0;
+        self.sequence = None;
+    }
+
+    fn required(&self, profile: &Profile) -> bool {
+        profile.use_crosshair_check && self.config.as_ref().is_none_or(|config| config.enabled)
+    }
+
+    fn observation<'a>(&self, frame: &'a Frame) -> Option<&'a CrosshairObservation> {
+        self.config.as_ref().filter(|config| config.enabled)?;
+        frame.crosshair.as_ref().filter(|observation| observation.revision == self.revision)
+    }
+
+    fn allows(&mut self, frame: Option<&Frame>, profile: &Profile) -> bool {
+        if !self.required(profile) {
+            return true;
+        }
+        let Some(config) = &self.config else { return false; };
+        let Some(frame) = frame.filter(|_| config.center_pct == profile.reference_pct()) else { return false; };
+        let Some(found) = self.observation(frame).map(|observation| observation.found) else {
+            self.miss_streak = config.grace_frames + 1;
+            self.sequence = Some(frame.sequence);
+            return false;
+        };
+        if self.sequence != Some(frame.sequence) {
+            self.sequence = Some(frame.sequence);
+            self.miss_streak = if found { 0 } else { self.miss_streak.saturating_add(1) };
+        }
+        self.miss_streak <= config.grace_frames
+    }
+
+    fn reference(&self, frame: &Frame, profile: &Profile) -> Option<[f64; 2]> {
+        let config = self.config.as_ref()?;
+        if !self.required(profile) || config.mode != CrosshairMode::Dynamic || config.center_pct != profile.reference_pct() {
+            return None;
+        }
+        let observation = self.observation(frame).filter(|observation| observation.found)?;
+        let center = observation.center?;
+        let dimensions = [frame.width, frame.height].map(f64::from);
+        if dimensions.contains(&0.0) || !(0..2).all(|axis| (0.0..=dimensions[axis] - 1.0).contains(&center[axis])) {
+            return None;
+        }
+        let base = std::array::from_fn::<_, 2, _>(|axis| {
+            (dimensions[axis] * config.center_pct[axis] / 100.0).round_ties_even().clamp(0.0, dimensions[axis] - 1.0)
+        });
+        let delta = [center[0] - base[0], center[1] - base[1]];
+        let distance = delta[0].hypot(delta[1]);
+        if distance > config.max_offset_px {
+            let scale = config.max_offset_px / distance;
+            return Some([base[0] + delta[0] * scale, base[1] + delta[1] * scale]);
+        }
+        Some(center)
+    }
 }
 
 struct TargetMatch {
@@ -236,14 +350,15 @@ struct Candidate {
 }
 
 const NO_TARGET: &str = "没有满足置信度、类别和有效范围的检测框";
+const CROSSHAIR_PAUSED: &str = "未检测到准星，暂停跟随";
 
 impl Frame {
     fn select(&self, profile: &Profile, lock: &mut TargetLock, smoothing: &mut Smoothing) -> Option<Candidate> {
-        self.select_with_motion(profile, lock, smoothing, false)
+        self.select_with_motion(profile, lock, smoothing, false, None)
     }
 
     fn select_with_motion(&self, profile: &Profile, lock: &mut TargetLock, smoothing: &mut Smoothing,
-        dual_stage: bool) -> Option<Candidate> {
+        dual_stage: bool, reference_override: Option<[f64; 2]>) -> Option<Candidate> {
         let started = Instant::now();
         let dimensions = [self.width, self.height];
         if dimensions.contains(&0) {
@@ -251,8 +366,10 @@ impl Frame {
         }
         // The decoder has already undone model letterboxing. Bounds and reference are in the source NDI frame.
         let image = dimensions.map(f64::from);
-        let reference = [image[0] * profile.reference_x.unwrap_or(50.0) / 100.0,
-            image[1] * profile.reference_y.unwrap_or(50.0) / 100.0];
+        let reference = reference_override.unwrap_or_else(|| {
+            let [x, y] = profile.reference_pct();
+            [image[0] * x / 100.0, image[1] * y / 100.0]
+        });
         let range = image[0].min(image[1]) * profile.range_percent / 200.0;
         let initial_range = profile.dynamic_range_percent.map_or(range, |percent| {
             (image[0].min(image[1]) * percent / 200.0).min(range)
@@ -429,6 +546,7 @@ pub struct AutomationController<D = DryRunDriver> {
     video_at: Option<u64>,
     model_ready: bool,
     frame: Option<Frame>,
+    crosshair: CrosshairGate,
     lock: TargetLock,
     smoothing: Smoothing,
     candidate: Option<(u64, Candidate)>,
@@ -455,7 +573,8 @@ impl<D: KmBoxDriver> AutomationController<D> {
             reason: "等待实时状态", active: None,
             buttons: 0, report_at: None, physical_report: None, confirmation: None, confirmation_used: false,
             link_at: 0, source: 0, source_name: String::new(), device: String::new(), model: 0, stream_live: false, video_at: None,
-            model_ready: false, frame: None, lock: TargetLock::default(), smoothing: Smoothing::default(),
+            model_ready: false, frame: None, crosshair: CrosshairGate::default(),
+            lock: TargetLock::default(), smoothing: Smoothing::default(),
             candidate: None, movement: Dispatcher::new(driver), last_ui: None, last_stop: None }
     }
     pub fn validate_profiles(profiles: &[Profile]) -> Result<(), String> {
@@ -485,6 +604,21 @@ impl<D: KmBoxDriver> AutomationController<D> {
         Ok(self.snapshot())
     }
 
+    pub(crate) fn configure_crosshair(&mut self, config: CrosshairConfig) -> (u64, Value) {
+        let active = self.active.map(|index| &self.bindings[index].profile);
+        let was_required = active.is_some_and(|profile| self.crosshair.required(profile));
+        self.crosshair.revision = self.crosshair.revision.wrapping_add(1);
+        self.crosshair.config = Some(config);
+        self.crosshair.reset();
+        let required = active.is_some_and(|profile| self.crosshair.required(profile));
+        if was_required || required {
+            self.clear_target();
+            self.state = AutomationState::Armed;
+            self.reason = if required { CROSSHAIR_PAUSED } else { "等待新的推理结果" };
+        }
+        (self.crosshair.revision, self.snapshot())
+    }
+
     fn armed(&self) -> bool {
         matches!(self.state, AutomationState::Armed | AutomationState::Running)
     }
@@ -498,6 +632,7 @@ impl<D: KmBoxDriver> AutomationController<D> {
             binding.reset(self.buttons);
         }
         self.active = None;
+        self.crosshair.reset();
         self.confirmation_used = false;
         self.clear_target();
     }
@@ -823,6 +958,7 @@ impl<D: KmBoxDriver> AutomationController<D> {
             return (cfg!(feature = "kmbox-hold-diagnostics") && mask_changed).then(|| self.snapshot());
         }
         self.clear_target();
+        self.crosshair.reset();
         self.active = next;
         self.confirmation_used = false;
         self.follow();
@@ -846,6 +982,7 @@ impl<D: KmBoxDriver> AutomationController<D> {
         let (report, at_ms) = self.physical_report?;
         let real = self.real.as_mut()?;
         self.active = Some(real_binding);
+        self.crosshair.reset();
         if let Some(frame) = &self.frame { real.armed_frame = frame.sequence; }
         if let Err(reason) = self.movement.driver.take_over(HeldInput { mask: real_mask, report, at_ms }) {
             return Some(self.stop(AutomationState::Fault, reason));
@@ -913,13 +1050,16 @@ impl<D: KmBoxDriver> AutomationController<D> {
         }
         let previously_locked = self.candidate.is_some();
         let selected = self.active.and_then(|index| self.bindings.get(index));
+        if selected.is_some_and(|binding| !self.crosshair.allows(self.frame.as_ref(), &binding.profile)) {
+            self.clear_target();
+            self.state = AutomationState::Armed;
+            self.reason = CROSSHAIR_PAUSED;
+            return;
+        }
         let resolution = selected.zip(self.frame.as_ref()).and_then(|(binding, frame)| {
-            let intent = if self.real.is_some() {
-                frame.select_with_motion(&binding.profile, &mut self.lock, &mut self.smoothing, true)
-            } else {
-                frame.select(&binding.profile, &mut self.lock, &mut self.smoothing)
-            };
-            intent.map(|intent| (frame.frame_at, intent))
+            let reference = self.crosshair.reference(frame, &binding.profile);
+            frame.select_with_motion(&binding.profile, &mut self.lock, &mut self.smoothing, self.real.is_some(), reference)
+                .map(|intent| (frame.frame_at, intent))
         });
         if let Some((timestamp, intent)) = resolution {
             let held = self.held_mask().and_then(|mask| {
@@ -1008,14 +1148,18 @@ impl<D: KmBoxDriver> AutomationController<D> {
                     if let Some(reason) = self.blocker() {
                         return Some(self.stop(AutomationState::Fault, reason));
                     }
-                    if self.active.is_some() {
-                        let previous = self.state;
-                        self.follow();
-                        if previous != self.state || self.last_ui.is_none_or(|at| at.elapsed() >= Duration::from_millis(33)) {
-                            self.last_ui = Some(Instant::now());
-                            return Some(self.snapshot());
-                        }
-                    }
+                }
+                let previous = (self.state, self.reason);
+                let following = self.armed() && self.active.is_some();
+                if following {
+                    self.follow();
+                }
+                if previous != (self.state, self.reason)
+                    || ((following || self.crosshair.config.as_ref().is_some_and(|config| config.enabled))
+                        && self.last_ui.is_none_or(|at| at.elapsed() >= Duration::from_millis(33)))
+                {
+                    self.last_ui = Some(Instant::now());
+                    return self.refresh_readiness().or_else(|| Some(self.snapshot()));
                 }
             }
             "worker_exit" => {
@@ -1036,9 +1180,14 @@ impl<D: KmBoxDriver> AutomationController<D> {
         let button_age = self.report_at.map(|instant| instant.elapsed().as_millis() as u64);
         let candidate = self.current_candidate();
         let active = self.active.and_then(|index| self.bindings.get(index));
+        let crosshair = self.frame.as_ref().filter(|frame| self.stream_live && self.model_ready && frame_fresh(frame.frame_at))
+            .and_then(|frame| self.crosshair.observation(frame));
         json!({"kind":"dry_run", "state":self.state, "armed":self.armed(), "active":active.is_some(),
                "profile_id":active.map(|binding| binding.profile.id), "profile_name":active.map(|binding| &binding.profile.name),
                "candidate":candidate, "reason":self.reason,
+               "crosshair_found":crosshair.map(|observation| observation.found),
+               "crosshair_pixels":crosshair.map(|observation| observation.pixels),
+               "crosshair_paused":self.armed() && self.reason == CROSSHAIR_PAUSED,
                "mode":if self.real_requested() { "real" } else { "dry_run" },
                "real_control_available":self.real.is_some(),
                "scheduled":self.movement.submitted, "expired":self.movement.expired,
@@ -1118,7 +1267,7 @@ pub(crate) fn replay_tracking(input: &Value) -> Result<Value, String> {
         let mut decisions = Vec::new();
         for (index, frame) in frames.iter().enumerate() {
             let frame = Frame { source: 0, model: 0, frame_at: frame.at_ms, sequence: index as u64 + 1,
-                width, height, boxes: frame.boxes.clone() };
+                width, height, boxes: frame.boxes.clone(), crosshair: None };
             let result = frame.select(&profile, &mut tracker, &mut smoothing).map(|candidate| {
                 json!({"track":candidate.track_id, "lock":candidate.lock_id, "center":candidate.center,
                     "anchor":candidate.anchor, "class":candidate.class,"delta":candidate.relative,
@@ -1151,8 +1300,8 @@ mod tracking_tests {
         for [dx, dy] in [[48.0, 0.0], [-48.0, 0.0], [0.0, 48.0], [0.0, -48.0]] {
             let [x, y] = [600.0 + dx, 540.0 + dy];
             let frame = Frame { source: 1, model: 1, frame_at: 16, sequence: 1, width: 1600, height: 900,
-                boxes: vec![[x - 22.0, y - 22.0, x + 22.0, y + 22.0, 0.9, 0.0]] };
-            let candidate = frame.select_with_motion(&profile, &mut TargetLock::default(), &mut Smoothing::default(), true).unwrap();
+                boxes: vec![[x - 22.0, y - 22.0, x + 22.0, y + 22.0, 0.9, 0.0]], crosshair: None };
+            let candidate = frame.select_with_motion(&profile, &mut TargetLock::default(), &mut Smoothing::default(), true, None).unwrap();
             assert_eq!(candidate.reference, [600.0, 540.0]);
             assert_eq!(candidate.offset, [dx, dy]);
             assert!(candidate.control_phase == Some(MotionPhase::Acquisition));
@@ -1168,7 +1317,8 @@ mod tracking_tests {
         let (mut lock, mut smoothing) = (TargetLock::default(), Smoothing::default());
         let mut select = |sequence, x| {
             Frame { source: 1, model: 1, frame_at: sequence * 16, sequence, width: 640, height: 640,
-                boxes: vec![detection(x, 0.0)] }.select_with_motion(&profile, &mut lock, &mut smoothing, true).unwrap()
+                boxes: vec![detection(x, 0.0)], crosshair: None }
+                .select_with_motion(&profile, &mut lock, &mut smoothing, true, None).unwrap()
         };
         let far = select(1, 372.0);
         select(2, 355.0);
@@ -1196,7 +1346,7 @@ mod tracking_tests {
         let mut smooth = Smoothing::default();
         let mut select = |seq, boxes| {
             Frame { source: 1, model: 1, width: 640, height: 640, sequence: seq,
-                frame_at: seq * 16, boxes }.select(&p, &mut lock, &mut smooth)
+                frame_at: seq * 16, boxes, crosshair: None }.select(&p, &mut lock, &mut smooth)
         };
         let start = select(1, vec![detection(280.0, 0.0), detection(375.0, 0.0)]).unwrap();
         for (seq, a, b) in [(2,294.0,358.0), (3,308.0,341.0), (4,322.0,324.0), (5,336.0,307.0)] {
@@ -1218,7 +1368,7 @@ mod tracking_tests {
         let mut lock = TargetLock::default();
         let mut smooth = Smoothing::default();
         let mut select = |sequence, frame_at, boxes| {
-            Frame { source:1, model:1, width:640, height:640, sequence, frame_at, boxes }
+            Frame { source:1, model:1, width:640, height:640, sequence, frame_at, boxes, crosshair: None }
                 .select(&profile, &mut lock, &mut smooth)
         };
         let first = select(1, 16, vec![detection(320.0, 0.0), detection(354.0, 1.0)]).unwrap();
@@ -1239,7 +1389,7 @@ mod tracking_tests {
         let mut smooth = Smoothing::default();
         let mut select = |seq, x| {
             Frame { source:1, model:1, width:640, height:640, sequence:seq, frame_at:seq * 16,
-                boxes:vec![detection(x, 0.0)] }.select(&p, &mut lock, &mut smooth)
+                boxes:vec![detection(x, 0.0)], crosshair: None }.select(&p, &mut lock, &mut smooth)
         };
         assert!(select(1, 342.0).is_none());
         let start = select(2, 324.0).unwrap();

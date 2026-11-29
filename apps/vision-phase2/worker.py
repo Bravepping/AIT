@@ -26,6 +26,46 @@ FRAME_MAX_AGE_MS = 250
 MIN_NEWER_FRAME_MS = 3
 
 
+def crosshair_lookup(colors):
+    lookup = np.zeros((3, 256), dtype=np.uint8)
+    for index, (r, g, b, tolerance) in enumerate(colors):
+        for channel, value in enumerate((r, g, b)):
+            low, high = max(0, value - tolerance), min(255, value + tolerance)
+            lookup[channel, low:high + 1] |= 1 << index
+    return lookup
+
+
+def detect_crosshair(rgb, settings, lookup):
+    if not settings["colors"]:
+        return {"found": False, "pixels": 0}
+    height, width = rgb.shape[:2]
+    px, py = settings["center_pct"]
+    cx = min(width - 1, max(0, round(width * px / 100)))
+    cy = min(height - 1, max(0, round(height * py / 100)))
+    radius = settings["radius_px"]
+    x0, x1 = max(0, cx - radius), min(width, cx + radius + 1)
+    y0, y1 = max(0, cy - radius), min(height, cy + radius + 1)
+    roi = rgb[y0:y1, x0:x1]
+    # Each bit represents one palette entry and must match all three channels.
+    colors = lookup[0, roi[:, :, 0]]
+    colors &= lookup[1, roi[:, :, 1]]
+    colors &= lookup[2, roi[:, :, 2]]
+    pixels = int(np.count_nonzero(colors))
+    found = pixels >= settings["min_pixels"]
+    result = {"found": found, "pixels": pixels}
+    if found and settings["mode"] == "dynamic":
+        dx = dy = 0.0
+        if pixels <= colors.size * 0.35:
+            ys, xs = np.nonzero(colors)
+            dx, dy = float(xs.mean()) + x0 - cx, float(ys.mean()) + y0 - cy
+            distance = math.hypot(dx, dy)
+            limit = settings["max_offset_px"]
+            if distance > limit:
+                dx, dy = dx * limit / distance, dy * limit / distance
+        result["center"] = [cx + dx, cy + dy]
+    return result
+
+
 class VisionWorker:
     def __init__(self, emit, desktop=False):
         self.emit = emit
@@ -46,8 +86,10 @@ class VisionWorker:
         self.model_id = 0
         self.model_request = None
         self.sample_request = None
+        self.crosshair_settings = None
         self.preview_fps = 0
         self.preview_id = 0
+        self.preview_raw = False
         self.preview_frames = 0
         self.preview_output = threading.Lock()
         self.runtime = None
@@ -196,6 +238,25 @@ class VisionWorker:
                 self.sample_request = (sample_id, path)
                 self.changed.notify_all()
 
+    def configure_crosshair(self, settings):
+        config = (settings, crosshair_lookup(settings["colors"])) if settings["enabled"] else None
+        with self.changed:
+            self.crosshair_settings = config
+
+    def sample_pixel(self, sample, x_norm, y_norm):
+        with self.changed:
+            frame = self.frame
+        if frame is None:
+            self.emit("crosshair_sample", sample=sample, error="当前无可用 NDI 视频帧")
+            return
+        if not (0 <= x_norm <= 1 and 0 <= y_norm <= 1):
+            self.emit("crosshair_sample", sample=sample, error="取色坐标超出预览范围")
+            return
+        rgb = frame[2]
+        height, width = rgb.shape[:2]
+        x, y = min(width - 1, int(x_norm * width)), min(height - 1, int(y_norm * height))
+        self.emit("crosshair_sample", sample=sample, rgb=rgb[y, x].tolist(), x=x, y=y)
+
     def prepare_frames(self):
         while True:
             with self.changed:
@@ -336,6 +397,7 @@ class VisionWorker:
                             or sequence < self.first_live_sequence):
                         continue
                     self.result = (sequence, source, model_id, rgb, frame_at, boxes)
+                    crosshair_settings = self.crosshair_settings
                     if total_runs > WARMUP_FRAMES:
                         timings.append((elapsed, receiver_ms, completed, *prep_timing, prepared_wait))
                     ready = time.monotonic()
@@ -343,8 +405,14 @@ class VisionWorker:
                         next_update = ready + 0.08
                         emit_result = True
                 if self.desktop and receiver_ms <= FRAME_MAX_AGE_MS:
+                    fields = {}
+                    if crosshair_settings is not None:
+                        settings, lookup = crosshair_settings
+                        observation = detect_crosshair(rgb, settings, lookup)
+                        observation["revision"] = settings.get("revision", 0)
+                        fields["crosshair"] = observation
                     self.emit("detections", model=model_id, source=source, frame_at=frame_at, sequence=sequence,
-                              width=width, height=height, boxes=boxes.tolist())
+                              width=width, height=height, boxes=boxes.tolist(), **fields)
                 if emit_result:
                     self.emit("inference", model=model_id, source=source, frame_at=frame_at,
                               elapsed=round(elapsed, 2), average=round(total_ms / total_runs, 2),
@@ -378,13 +446,14 @@ class VisionWorker:
             fields = {"error": str(ex)}
         self.emit("sample", sample=sample_id, model=model_id, **fields)
 
-    def set_preview(self, fps, preview_id, error=None):
+    def set_preview(self, fps, preview_id, error=None, *, raw=False):
         with self.preview_output:
             with self.changed:
                 if error is not None and preview_id != self.preview_id:
                     return
                 self.preview_fps = fps if fps in (5, 10, 15, 30, 60) else 0
                 self.preview_id = preview_id
+                self.preview_raw = raw
                 count = self.preview_frames
                 self.changed.notify_all()
             self.emit("preview_state", fps=self.preview_fps, preview=preview_id, frames=count, error=error)
@@ -397,7 +466,8 @@ class VisionWorker:
                 self.changed.wait_for(lambda: self.closed or self.preview_fps and self.frame is not None, timeout=0.25)
                 if self.closed:
                     return
-                fps, preview_id, frame, result = self.preview_fps, self.preview_id, self.frame, self.result
+                fps, preview_id, raw = self.preview_fps, self.preview_id, self.preview_raw
+                frame, result = self.frame, self.result
             if not fps or frame is None:
                 continue
             now = time.monotonic()
@@ -405,7 +475,7 @@ class VisionWorker:
                 time.sleep(interval - now)
                 continue
             sequence, source, rgb, frame_at, _ = frame
-            annotated = result is not None and result[1] == source and frame_at - result[4] <= 250
+            annotated = not raw and result is not None and result[1] == source and frame_at - result[4] <= 250
             if annotated:
                 sequence, source, model, rgb, frame_at, boxes = result
             else:
@@ -415,7 +485,7 @@ class VisionWorker:
                 time.sleep(0.02)
                 continue
             try:
-                image = render_preview(rgb, boxes)
+                image = render_preview(rgb, boxes, draw_center=not raw)
                 with self.preview_output:
                     with self.changed:
                         if (self.preview_id != preview_id or not self.preview_fps or self.source_id != source
@@ -518,9 +588,13 @@ def main():
                 elif command == "sample":
                     worker.sample(message["sample"], message["model"], message["path"])
                 elif command == "preview":
-                    worker.set_preview(message["fps"], message["preview"])
+                    worker.set_preview(message["fps"], message["preview"], raw=message.get("raw", False))
                 elif command == "cuda_check":
                     worker.check_cuda()
+                elif command == "crosshair":
+                    worker.configure_crosshair(message)
+                elif command == "sample_pixel":
+                    worker.sample_pixel(message["sample"], message["x_norm"], message["y_norm"])
             except Exception as ex:
                 emit("log", text=str(ex))
     finally:

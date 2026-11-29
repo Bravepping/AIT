@@ -13,12 +13,14 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageOps
 
 from ndi_capture import NdiRuntime, Video, bind, copy_rgb
 from vision_model import decode, letterbox
+from worker import VisionWorker, crosshair_lookup, detect_crosshair
 
 
 class SendConfig(c.Structure):
@@ -211,7 +213,112 @@ def compare_ndi(model, runtime, image_path, output):
                                   "nominal_fps": 120, "preview_frames": 0, "results": summaries}, indent=2), encoding="utf-8")
 
 
+def verify_crosshair():
+    rgb = np.zeros((640, 640, 4), dtype=np.uint8)[:, :, :3]
+    settings = {
+        "enabled": True, "revision": 7, "center_pct": [0, 0], "radius_px": 5,
+        "min_pixels": 4, "mode": "gate", "max_offset_px": 12,
+        "colors": [[255, 0, 0, 5], [0, 255, 0, 0], [255, 0, 0, 0]],
+    }
+    def detect(pixels, config):
+        return detect_crosshair(pixels, config, crosshair_lookup(config["colors"]))
+
+    rgb[0, :2] = [250, 5, 0]
+    rgb[2, 1] = [255, 255, 0]  # The channels must match the same color.
+    rgb[1, :2] = [0, 255, 0]
+    assert detect(rgb, settings) == {"found": True, "pixels": 4}
+    rgb[0, 0] = 0
+    assert detect(rgb, settings) == {"found": False, "pixels": 3}
+    rgb[-1, -1] = [255, 0, 0]
+    assert detect(rgb, dict(settings, center_pct=[100, 100], min_pixels=1)) == {
+        "found": True, "pixels": 1,
+    }
+
+    settings.update(center_pct=[50, 50], radius_px=35, mode="dynamic")
+    rgb[285:356, 285:356] = [0, 255, 0]
+    assert detect(rgb, settings) == {"found": True, "pixels": 5041, "center": [320.0, 320.0]}
+    rgb[285:356, 285:356] = 0
+    rgb[320:322, 325:327] = [255, 0, 0]
+    assert detect(rgb, settings)["center"] == [325.5, 320.5]
+    rgb[320:322, 325:327] = 0
+    rgb[324:326, 340:342] = [255, 0, 0]
+    result = detect(rgb, settings)
+    assert result["found"] and result["pixels"] == 4
+    assert np.isclose(np.linalg.norm(np.array(result["center"]) - [320, 320]), 12.0)
+    assert detect(rgb, dict(settings, colors=[])) == {"found": False, "pixels": 0}
+
+    rgb[64, 128] = [7, 219, 131]
+    messages = queue.Queue()
+    worker = VisionWorker(lambda kind, **payload: messages.put((kind, payload)), desktop=True)
+
+    def receive(kind):
+        while True:
+            name, message = messages.get(timeout=5)
+            if name == kind:
+                return message
+
+    def submit_frame(sequence, pixels):
+        with worker.changed:
+            worker.frame = sequence, worker.source_id, pixels, time.time_ns() // 1_000_000, time.perf_counter_ns()
+            worker.changed.notify_all()
+
+    class TestModel:
+        provider = "CPU"
+        description = "synthetic crosshair test"
+        test_ms = 1
+        test_count = 0
+        backend_details = {}
+
+        def __init__(self, *_):
+            pass
+
+        def infer_prepared(self, prepared, threshold):
+            return np.empty((0, 6)), 1.0
+
+        def close(self):
+            pass
+
+    try:
+        worker.sample_pixel(1, 0.2, 0.1)
+        assert receive("crosshair_sample").get("error")
+        with patch("worker.VisionModel", TestModel):
+            worker.load(1, "unused.onnx", "CPU")
+            assert receive("model")["provider"] == "CPU"
+            worker.configure_crosshair(settings)
+            submit_frame(1, rgb)
+            first = receive("detections")
+            assert first["sequence"] == 1 and first["crosshair"] == dict(result, revision=7), first
+            worker.sample_pixel(2, 0.2, 0.1)
+            assert receive("crosshair_sample") == {"sample": 2, "rgb": [7, 219, 131], "x": 128, "y": 64}
+            worker.sample_pixel(3, 1, 1)
+            assert receive("crosshair_sample")["rgb"] == [255, 0, 0]
+            blank = np.zeros((640, 640, 3), dtype=np.uint8)
+            submit_frame(2, blank)
+            second = receive("detections")
+            assert second["sequence"] == 2 and second["crosshair"] == {"found": False, "pixels": 0, "revision": 7}
+            worker.configure_crosshair(dict(settings, enabled=False, revision=8))
+            submit_frame(3, rgb)
+            third = receive("detections")
+            assert third["sequence"] == 3 and "crosshair" not in third
+    finally:
+        worker.close()
+
+    settings["colors"] += [[index, 20, 30, 0] for index in range(5)]
+    lookup = crosshair_lookup(settings["colors"])
+    for _ in range(20):
+        detect_crosshair(rgb, settings, lookup)
+    durations = []
+    for _ in range(250):
+        started = time.perf_counter_ns()
+        detect_crosshair(rgb, settings, lookup)
+        durations.append((time.perf_counter_ns() - started) / 1e6)
+    p50, p95 = np.percentile(durations, [50, 95])
+    assert p95 < 0.5, f"crosshair ROI p95 {p95:.3f} ms exceeds 0.5 ms"
+    print(f"PASS crosshair ROI, same-frame events, raw RGB sampling; 640x640 / 8 colors p50={p50:.3f} ms p95={p95:.3f} ms")
+
+
 def run(model, runtime):
+    verify_crosshair()
     rgb = np.zeros((360, 640, 3), dtype=np.uint8)
     tensor, transform = letterbox(rgb)
     assert tensor.shape == (1, 3, 640, 640)
@@ -307,7 +414,9 @@ def run(model, runtime):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--compare-ndi":
+    if sys.argv[1] == "--crosshair":
+        verify_crosshair()
+    elif sys.argv[1] == "--compare-ndi":
         compare_ndi(*(Path(argument).resolve() for argument in sys.argv[2:]))
     elif sys.argv[1] == "--verify-trt-recovery":
         verify_trt_recovery(*(Path(argument).resolve() for argument in sys.argv[2:]))

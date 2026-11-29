@@ -27,6 +27,8 @@ MIN_NEWER_FRAME_MS = 3
 
 
 def crosshair_lookup(colors):
+    if len(colors) > 8:
+        raise ValueError("准星检测最多支持 8 种颜色")
     lookup = np.zeros((3, 256), dtype=np.uint8)
     for index, (r, g, b, tolerance) in enumerate(colors):
         for channel, value in enumerate((r, g, b)):
@@ -449,7 +451,7 @@ class VisionWorker:
     def set_preview(self, fps, preview_id, error=None, *, raw=False):
         with self.preview_output:
             with self.changed:
-                if error is not None and preview_id != self.preview_id:
+                if preview_id < self.preview_id or (error is not None and preview_id != self.preview_id):
                     return
                 self.preview_fps = fps if fps in (5, 10, 15, 30, 60) else 0
                 self.preview_id = preview_id

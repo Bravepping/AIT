@@ -532,10 +532,12 @@ fn start_crosshair_gate(use_check: bool, enabled: bool, grace: u8, mode: &str)
     -> (AutomationController<MockKmBox>, u64)
 {
     let mut gate = real_gate_with(3, json!([1]), 120, true, 1, use_check);
-    let (revision, _) = gate.configure_crosshair(crosshair_config(enabled, grace, mode));
+    let (revision, _) = gate.configure_crosshair(&mut crosshair_config(enabled, grace, mode));
     send_frame(&mut gate, 1, &FIRST);
     gate.buttons(&physical_input(0, 1));
-    assert!(gate.arm_real(1).is_ok());
+    let armed = gate.arm_real(1).unwrap();
+    assert!(armed["profile_id"].is_null());
+    assert_eq!(armed["crosshair_profile_id"], 1);
     gate.buttons(&physical_input(3, 2));
     (gate, revision)
 }
@@ -557,6 +559,39 @@ fn crosshair_gate_requires_both_switches() {
         send_frame(&mut gate, 2, &FIRST);
         assert_eq!(gate.snapshot()["state"], "Running");
         assert!(gate.movement.has_pending());
+    }
+}
+
+#[test]
+fn crosshair_uses_each_active_dry_run_profiles_reference() {
+    let mut gate = setup(MockKmBox::default()).unwrap();
+    let profiles = [(1, 1, 40.0), (2, 2, 65.0)].map(|(id, mask, reference_x)| {
+        serde_json::from_value(json!({"id":id,"mask":mask,"reference_x":reference_x,
+            "enabled_classes":[1],"use_crosshair_check":true})).unwrap()
+    });
+    gate.configure(Vec::from(profiles)).unwrap();
+    let mut editor_config = crosshair_config(true, 0, "gate");
+    gate.configure_crosshair(&mut editor_config);
+    send_frame(&mut gate, 1, &FIRST);
+    gate.buttons(&physical_input(0, 1));
+    assert!(gate.arm().unwrap()["crosshair_profile_id"].is_null());
+
+    for (id, mask, reference_x, report) in [(1, 1, 40.0, 2), (2, 2, 65.0, 3)] {
+        let activated = gate.buttons(&physical_input(mask, report)).unwrap();
+        assert_eq!(activated["crosshair_profile_id"], id);
+        assert_eq!(activated["crosshair_paused"], true);
+        assert!(activated["crosshair_found"].is_null());
+
+        let mut editor_config = crosshair_config(true, 0, "gate");
+        let (revision, _) = gate.configure_crosshair(&mut editor_config);
+        assert_eq!(json!(editor_config)["center_pct"], json!([reference_x, 50.0]));
+        crosshair_frame(&mut gate, report, revision, true, None);
+        assert_eq!(gate.snapshot()["candidate"]["reference"], json!([reference_x * 6.4, 320.0]));
+
+        let (same_revision, update) = gate.configure_crosshair(&mut crosshair_config(true, 0, "gate"));
+        assert_eq!(same_revision, revision);
+        assert_eq!(update["state"], "Running");
+        assert_eq!(update["crosshair_paused"], false);
     }
 }
 
@@ -590,7 +625,9 @@ fn crosshair_gate_pauses_after_grace_recovers_and_stops_on_release() {
     assert_eq!(gate.snapshot()["crosshair_paused"], true);
     assert!(gate.movement.driver.axes_taken());
     gate.buttons(&physical_input(2, 3));
-    assert_eq!(gate.snapshot()["state"], "Stopped");
+    let stopped = gate.snapshot();
+    assert_eq!(stopped["state"], "Stopped");
+    assert_eq!(stopped["crosshair_profile_id"], 1);
     assert!(!gate.movement.driver.axes_taken() && !gate.movement.has_pending());
 }
 
@@ -617,7 +654,7 @@ fn crosshair_rejects_stale_settings_and_limits_dynamic_reference() {
     crosshair_frame(&mut gate, 2, old_revision, true, Some([340.0, 320.0]));
     assert_eq!(gate.snapshot()["candidate"]["reference"], json!([320.0, 320.0]));
 
-    let (revision, update) = gate.configure_crosshair(crosshair_config(true, 2, "dynamic"));
+    let (revision, update) = gate.configure_crosshair(&mut crosshair_config(true, 2, "dynamic"));
     assert_eq!(update["crosshair_paused"], true);
     assert!(!gate.movement.has_pending());
     crosshair_frame(&mut gate, 3, old_revision, true, Some([340.0, 320.0]));

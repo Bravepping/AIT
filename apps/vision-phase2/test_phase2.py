@@ -279,6 +279,10 @@ def verify_crosshair():
             pass
 
     try:
+        worker.set_preview(0, 2)
+        worker.set_preview(30, 1, raw=True)
+        assert receive("preview_state")["preview"] == 2
+        assert worker.preview_id == 2 and worker.preview_fps == 0 and not worker.preview_raw
         worker.sample_pixel(1, 0.2, 0.1)
         assert receive("crosshair_sample").get("error")
         with patch("worker.VisionModel", TestModel):
@@ -305,6 +309,12 @@ def verify_crosshair():
 
     settings["colors"] += [[index, 20, 30, 0] for index in range(5)]
     lookup = crosshair_lookup(settings["colors"])
+    try:
+        crosshair_lookup(settings["colors"] + [[255, 255, 255, 0]])
+    except ValueError as error:
+        assert "8" in str(error)
+    else:
+        raise AssertionError("crosshair lookup accepted more than eight colors")
     for _ in range(20):
         detect_crosshair(rgb, settings, lookup)
     durations = []

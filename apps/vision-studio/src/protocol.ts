@@ -85,6 +85,7 @@ export type DryRun = {
   mode: 'dry_run' | 'real'; real_control_available: boolean
   scheduled?: number; expired?: number
   queue_ms?: number | null
+  crosshair_profile_id?: number | null
   crosshair_found?: boolean | null
   crosshair_pixels?: number | null
   crosshair_paused?: boolean

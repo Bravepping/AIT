@@ -289,7 +289,7 @@ fn start_worker(
 }
 
 #[tauri::command]
-fn send_worker(state: State<WorkerState>, dry_run: State<DryRunState>, command: WorkerCommand) -> Result<(), String> {
+fn send_worker(state: State<WorkerState>, dry_run: State<DryRunState>, mut command: WorkerCommand) -> Result<(), String> {
     let mut slot = state.0.lock().map_err(|error| error.to_string())?;
     match &command {
         WorkerCommand::Model { model, .. } => dry_run.update(|gate| gate.request_model(*model)),
@@ -297,12 +297,17 @@ fn send_worker(state: State<WorkerState>, dry_run: State<DryRunState>, command: 
         _ => {}
     }
     let worker = slot.as_mut().ok_or("推理进程尚未启动")?;
-    let mut payload = serde_json::to_value(&command).map_err(|error| error.to_string())?;
-    if let WorkerCommand::Crosshair { config } = command {
+    let crosshair_revision = if let WorkerCommand::Crosshair { config } = &mut command {
         config.validate()?;
         let mut gate = dry_run.gate.lock().map_err(|error| error.to_string())?;
         let (revision, update) = gate.configure_crosshair(config);
         dry_run.event(update);
+        Some(revision)
+    } else {
+        None
+    };
+    let mut payload = serde_json::to_value(command).map_err(|error| error.to_string())?;
+    if let Some(revision) = crosshair_revision {
         payload["revision"] = json!(revision);
     }
     if payload["cmd"] == "model" {

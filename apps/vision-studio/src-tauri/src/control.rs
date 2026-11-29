@@ -201,7 +201,7 @@ enum CrosshairMode {
     Dynamic,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(crate) struct CrosshairConfig {
     enabled: bool,
     center_pct: [f64; 2],
@@ -253,8 +253,11 @@ impl CrosshairGate {
         profile.use_crosshair_check && self.config.as_ref().is_none_or(|config| config.enabled)
     }
 
-    fn observation<'a>(&self, frame: &'a Frame) -> Option<&'a CrosshairObservation> {
-        self.config.as_ref().filter(|config| config.enabled)?;
+    fn observation<'a>(&self, frame: &'a Frame, profile: Option<&Profile>) -> Option<&'a CrosshairObservation> {
+        let config = self.config.as_ref().filter(|config| config.enabled)?;
+        if profile.is_some_and(|profile| config.center_pct != profile.reference_pct()) {
+            return None;
+        }
         frame.crosshair.as_ref().filter(|observation| observation.revision == self.revision)
     }
 
@@ -263,8 +266,8 @@ impl CrosshairGate {
             return true;
         }
         let Some(config) = &self.config else { return false; };
-        let Some(frame) = frame.filter(|_| config.center_pct == profile.reference_pct()) else { return false; };
-        let Some(found) = self.observation(frame).map(|observation| observation.found) else {
+        let Some(frame) = frame else { return false; };
+        let Some(found) = self.observation(frame, Some(profile)).map(|observation| observation.found) else {
             self.miss_streak = config.grace_frames + 1;
             self.sequence = Some(frame.sequence);
             return false;
@@ -278,10 +281,10 @@ impl CrosshairGate {
 
     fn reference(&self, frame: &Frame, profile: &Profile) -> Option<[f64; 2]> {
         let config = self.config.as_ref()?;
-        if !self.required(profile) || config.mode != CrosshairMode::Dynamic || config.center_pct != profile.reference_pct() {
+        if !self.required(profile) || config.mode != CrosshairMode::Dynamic {
             return None;
         }
-        let observation = self.observation(frame).filter(|observation| observation.found)?;
+        let observation = self.observation(frame, Some(profile)).filter(|observation| observation.found)?;
         let center = observation.center?;
         let dimensions = [frame.width, frame.height].map(f64::from);
         if dimensions.contains(&0.0) || !(0..2).all(|axis| (0.0..=dimensions[axis] - 1.0).contains(&center[axis])) {
@@ -604,11 +607,26 @@ impl<D: KmBoxDriver> AutomationController<D> {
         Ok(self.snapshot())
     }
 
-    pub(crate) fn configure_crosshair(&mut self, config: CrosshairConfig) -> (u64, Value) {
+    fn crosshair_profile(&self) -> Option<&Profile> {
+        self.active.or_else(|| self.real.as_ref().map(|real| real.binding))
+            .and_then(|index| self.bindings.get(index)).map(|binding| &binding.profile)
+            .or_else(|| {
+                let (id, _) = self.rearm_after_release?;
+                self.bindings.iter().map(|binding| &binding.profile).find(|profile| profile.id == id)
+            })
+    }
+
+    pub(crate) fn configure_crosshair(&mut self, config: &mut CrosshairConfig) -> (u64, Value) {
+        if let Some(profile) = self.crosshair_profile() {
+            config.center_pct = profile.reference_pct();
+        }
+        if self.crosshair.config.as_ref() == Some(&*config) {
+            return (self.crosshair.revision, self.snapshot());
+        }
         let active = self.active.map(|index| &self.bindings[index].profile);
         let was_required = active.is_some_and(|profile| self.crosshair.required(profile));
         self.crosshair.revision = self.crosshair.revision.wrapping_add(1);
-        self.crosshair.config = Some(config);
+        self.crosshair.config = Some(config.clone());
         self.crosshair.reset();
         let required = active.is_some_and(|profile| self.crosshair.required(profile));
         if was_required || required {
@@ -1180,11 +1198,13 @@ impl<D: KmBoxDriver> AutomationController<D> {
         let button_age = self.report_at.map(|instant| instant.elapsed().as_millis() as u64);
         let candidate = self.current_candidate();
         let active = self.active.and_then(|index| self.bindings.get(index));
+        let crosshair_profile = self.crosshair_profile();
         let crosshair = self.frame.as_ref().filter(|frame| self.stream_live && self.model_ready && frame_fresh(frame.frame_at))
-            .and_then(|frame| self.crosshair.observation(frame));
+            .and_then(|frame| self.crosshair.observation(frame, crosshair_profile));
         json!({"kind":"dry_run", "state":self.state, "armed":self.armed(), "active":active.is_some(),
                "profile_id":active.map(|binding| binding.profile.id), "profile_name":active.map(|binding| &binding.profile.name),
                "candidate":candidate, "reason":self.reason,
+               "crosshair_profile_id":crosshair_profile.map(|profile| profile.id),
                "crosshair_found":crosshair.map(|observation| observation.found),
                "crosshair_pixels":crosshair.map(|observation| observation.pixels),
                "crosshair_paused":self.armed() && self.reason == CROSSHAIR_PAUSED,

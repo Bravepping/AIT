@@ -107,11 +107,11 @@ const inference = shallowRef<(Inference & { fps?: number }) | null>(null)
 const previewRate = ref(0)
 const preferredPreview = ref(previewRates.includes(preferences.preview) ? preferences.preview : 30)
 const previewImage = ref('')
-const crosshairSampling = ref<{ colorId: number; request: number | null } | null>(null)
+const crosshairSampling = ref<{ colorId: number; request: number | null; previousPreviewRate: number } | null>(null)
 const crosshairSampleMessage = ref('')
 const crosshairSyncError = ref(false)
 let crosshairSampleId = 0
-let crosshairSync = Promise.resolve(true)
+let crosshairSync = Promise.resolve()
 const previewFrames = ref(0)
 const cudaChecking = ref(false)
 const cudaStatus = ref('')
@@ -133,13 +133,19 @@ let pendingRealStart: AbortController | null = null
 let profileSync: Promise<boolean> = Promise.resolve(true)
 
 const ready = computed(() => workerState.value === 'ready')
+const crosshairProfile = computed(() =>
+  profiles.value.find(entry => entry.id === dryRun.value.crosshair_profile_id) ?? profile.value,
+)
 const crosshairStatus = computed(() => {
-  const current = profiles.value.find(entry => entry.id === dryRun.value.profile_id) ?? profile.value
-  if (!crosshair.value.enabled || !current.useCrosshairCheck) return '未启用'
-  if (dryRun.value.crosshair_paused) return '未检测到（已暂停）'
-  if (dryRun.value.crosshair_found === true) return `已命中（${dryRun.value.crosshair_pixels ?? 0} px）`
-  if (dryRun.value.crosshair_found === false) return dryRun.value.active ? '未检测到（容错中）' : '未检测到'
-  return '等待检测结果'
+  if (!crosshair.value.enabled) return '未启用'
+  const gateEnabled = crosshairProfile.value.useCrosshairCheck
+  const prefix = gateEnabled ? '' : '仅预览 · '
+  if (gateEnabled && dryRun.value.crosshair_paused) return '未检测到（已暂停）'
+  if (dryRun.value.crosshair_found === true) return `${prefix}已命中（${dryRun.value.crosshair_pixels ?? 0} px）`
+  if (dryRun.value.crosshair_found === false) {
+    return gateEnabled && dryRun.value.active ? '未检测到（容错中）' : `${prefix}未检测到`
+  }
+  return `${prefix}等待检测结果`
 })
 const crosshairCommand = computed<Extract<Command, { cmd: 'crosshair' }>>(() => {
   const settings = crosshair.value
@@ -148,7 +154,7 @@ const crosshairCommand = computed<Extract<Command, { cmd: 'crosshair' }>>(() => 
   }
   return {
     cmd: 'crosshair', enabled: settings.enabled, mode: settings.mode,
-    center_pct: [percent(profile.value.referenceX), percent(profile.value.referenceY)],
+    center_pct: [percent(crosshairProfile.value.referenceX), percent(crosshairProfile.value.referenceY)],
     radius_px: settings.radiusPx, min_pixels: settings.minPixels,
     max_offset_px: settings.maxOffsetPx, grace_frames: settings.graceFrames,
     colors: settings.colors.filter(color => color.enabled).map(color => [...color.rgb, color.tolerance]),
@@ -336,6 +342,7 @@ async function setPreview(fps: number) {
   const revision = ++previewRevision
   const ok = await send({ cmd: 'preview', fps, preview: revision, raw: !!crosshairSampling.value })
   if (!ok && revision === previewRevision) previewRate.value = previousRate
+  return ok
 }
 
 function crosshairNumber(event: Event, current: number, min: number, max: number) {
@@ -369,16 +376,20 @@ async function startCrosshairSample(color: CrosshairColor) {
     return
   }
   crosshairSampleMessage.value = ''
-  crosshairSampling.value = { colorId: color.id, request: null }
+  const previousPreviewRate = previewRate.value
+  crosshairSampling.value = { colorId: color.id, request: null, previousPreviewRate }
+  const sampling = crosshairSampling.value
   page.value = '总览'
-  await setPreview(previewRate.value || preferredPreview.value)
-  if (!previewRate.value && crosshairSampling.value) finishCrosshairSample('无法开启 NDI 预览，请重试。')
+  const ok = await setPreview(previousPreviewRate || preferredPreview.value)
+  if (!ok && crosshairSampling.value === sampling) finishCrosshairSample('无法开启 NDI 预览，请重试。')
 }
 
 function finishCrosshairSample(message: string, returnToSettings = true) {
+  const sampling = crosshairSampling.value
+  if (!sampling) return
   crosshairSampling.value = null
   crosshairSampleMessage.value = message
-  if (previewRate.value && ready.value) void setPreview(previewRate.value)
+  if (ready.value) void setPreview(sampling.previousPreviewRate)
   if (returnToSettings) page.value = '目标识别'
 }
 
@@ -1013,13 +1024,14 @@ watch(page, (current) => {
 watch(streamState, (state) => {
   if (state !== 'live' && crosshairSampling.value) finishCrosshairSample('当前无可用 NDI 视频帧')
 })
-watch([ready, () => JSON.stringify(crosshairCommand.value)], ([online]) => {
+watch([ready, () => JSON.stringify(crosshairCommand.value)], ([online, serialized]) => {
   if (!online) return
   const command = crosshairCommand.value
+  const workerSession = session
   crosshairSync = crosshairSync.then(async () => {
+    if (!ready.value || session !== workerSession || JSON.stringify(crosshairCommand.value) !== serialized) return
     const ok = await send(command)
     crosshairSyncError.value = !ok
-    return ok
   })
 })
 watch(startOnOpen, (enabled) => localStorage.setItem('vision-start-on-open', JSON.stringify(enabled)))
@@ -1323,7 +1335,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
         <section class="card crosshair-settings">
           <h2>准星颜色检测</h2>
           <label class="key-chip"><input v-model="crosshair.enabled" type="checkbox" />全局开启准星检测</label>
-          <p class="status">检测 {{ profile.name }} 的预设准星位置。暂停跟随需在该热键方案中启用准星检测。</p>
+          <p class="status">检测 {{ crosshairProfile.name }} 的预设准星位置。暂停跟随需在该热键方案中启用准星检测。</p>
           <label>检测模式
             <select v-model="crosshair.mode">
               <option value="gate">仅门控</option>
@@ -1524,7 +1536,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
             <div><dt>最近一次队列等待</dt><dd>{{ format(dryRun.queue_ms, 2) }} ms</dd></div>
             <div><dt>检测框中心</dt><dd>{{ candidate?.center.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
             <div><dt>锁定点</dt><dd>{{ candidate?.anchor.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
-            <div><dt>参考点</dt><dd>{{ candidate?.reference.join(', ') ?? '—' }}</dd></div>
+            <div><dt>参考点</dt><dd>{{ candidate?.reference.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
             <div><dt>归一化坐标</dt><dd>{{ candidate?.normalized.map(v => format(v, 3)).join(', ') ?? '—' }}</dd></div>
             <div><dt>参考偏移</dt><dd>{{ candidate?.offset.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
             <div><dt>实际换算比例 X/Y</dt><dd>{{ candidate?.signed_scale.map(v => format(v, 6)).join(' / ') ?? '—' }}</dd></div>

@@ -282,6 +282,28 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                         status(8, "fault")
                         mask_packet(0)
                         wait(lambda item: item.get("kind") == "kmbox" and not item["connected"] and not item["busy"])
+
+                        drop_move_ack.clear()
+                        send("connect", ip="127.0.0.1", port=fake.getsockname()[1], uuid="1234ABCD")
+                        mask_packet(0)
+                        wait(lambda item: item.get("connected"))
+                        send("monitor", port=port)
+                        wait(lambda item: item.get("monitoring"))
+                        keys(0, idle=True)
+                        send("auto_enable", mask=2, mask_axes=False)
+                        wait(lambda item: item.get("kind") == "auto_available")
+                        held_right = keys(2, idle=True)
+                        take_over(6, held_right)
+                        takeover_status(6, "acknowledged")
+                        assert mask_commands.empty()
+                        send("relative_move", dx=2, dy=-1, id=9,
+                             expires_at_ms=time.time_ns() // 1_000_000 + 45, hold_mask=2,
+                             report=held_right["reports"], report_at_ms=held_right["report_at_ms"])
+                        moves.get(timeout=2)
+                        status(9, "acknowledged")
+                        keys(0)
+                        assert mask_commands.empty()
+                        assert axes_status("restored")["xy_status"] == "restored"
                     elif controller:
                         held = keys(3, idle=True)
                         command = subprocess.check_output([str(controller), "--verify-kmbox-commands",
@@ -353,7 +375,7 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
         expected_commands.add(0x23234343)
     if auto_tracking or controller:
         expected_commands.add(0xaede7345)
-        assert commands.count(0xaede7345) == (3 if auto_tracking else 1)
+        assert commands.count(0xaede7345) == (4 if auto_tracking else 1)
     assert set(commands) == expected_commands, commands
     result = {"status": "PASS", "input": "simulated UDP device", "physical_keys": 5,
               "stale_report_locks": True, "move_rejected": True,

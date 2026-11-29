@@ -32,7 +32,7 @@ pub trait KmBoxDriver {
     fn submit_relative(&mut self, movement: RelativeMove, context: MoveContext) -> Result<(), &'static str>;
     fn ready(&self) -> bool { true }
     fn can_arm_live(&self) -> bool { false }
-    fn start_live(&mut self) -> Result<(), &'static str> { Err("真实控制接口未连接") }
+    fn start_live(&mut self, _mask: u8, _mask_axes: bool) -> Result<(), &'static str> { Err("真实控制接口未连接") }
     fn take_over(&mut self, _: HeldInput) -> Result<(), &'static str> { Err("真实控制接口未连接") }
     fn axes_taken(&self) -> bool { false }
     fn stop_live(&mut self) {}
@@ -94,6 +94,7 @@ pub(crate) struct RuntimeDriver {
     permission: LivePermission,
     restored: bool,
     box_busy: bool,
+    mask_axes: bool,
     recovery_unconfirmed: bool,
     connected_device: String,
     pending_recovery_device: Option<String>,
@@ -141,7 +142,7 @@ impl RuntimeDriver {
     }
 
     pub fn axes_need_recovery(&self) -> bool {
-        matches!(self.permission, LivePermission::Masking(_) | LivePermission::Active)
+        (self.mask_axes && matches!(self.permission, LivePermission::Masking(_) | LivePermission::Active))
             || self.recovery_unconfirmed
             || self.pending_recovery_device.is_some()
     }
@@ -166,6 +167,7 @@ impl RuntimeDriver {
     pub fn reset_connection(&mut self) {
         self.permission = LivePermission::Stopped;
         self.restored = false;
+        self.mask_axes = false;
         self.outstanding = None;
     }
 }
@@ -173,7 +175,7 @@ impl RuntimeDriver {
 impl KmBoxDriver for RuntimeDriver {
     fn submit_relative(&mut self, movement: RelativeMove, context: MoveContext) -> Result<(), &'static str> {
         if context.target.is_none() { return Ok(()); }
-        if !self.axes_taken() { return Err("KMBox 尚未应答屏蔽物理 X/Y"); }
+        if !self.axes_taken() { return Err("KMBox 尚未确认按住接管"); }
         let pipe = self.pipe.as_ref().ok_or("KMBox 控制进程未连接")?;
         let mut request = KmBoxPipe(Vec::new());
         request.submit_relative(movement, context)?;
@@ -186,11 +188,13 @@ impl KmBoxDriver for RuntimeDriver {
 
     fn can_arm_live(&self) -> bool { self.restored && !self.box_busy && self.ready() }
 
-    fn start_live(&mut self) -> Result<(), &'static str> {
+    fn start_live(&mut self, mask: u8, mask_axes: bool) -> Result<(), &'static str> {
         if self.outstanding.is_some() { return Err("上一条 KMBox 命令尚未完成"); }
         if !self.restored { return Err("请先确认 KMBox 已解除物理 X/Y 屏蔽"); }
         self.pipe.as_ref().ok_or("KMBox 控制进程未连接")?
-            .message(&serde_json::json!({"cmd":"auto_enable"})).map_err(|_| "KMBox 武装传输失败")?;
+            .message(&serde_json::json!({"cmd":"auto_enable", "mask": mask, "mask_axes": mask_axes}))
+            .map_err(|_| "KMBox 武装传输失败")?;
+        self.mask_axes = mask_axes;
         self.permission = LivePermission::Armed;
         Ok(())
     }
@@ -198,10 +202,12 @@ impl KmBoxDriver for RuntimeDriver {
     fn take_over(&mut self, held: HeldInput) -> Result<(), &'static str> {
         if !matches!(self.permission, LivePermission::Armed) { return Err("KMBox 未武装"); }
         self.takeover_id += 1;
-        self.restored = false;
-        self.recovery_unconfirmed = true;
-        if !self.connected_device.is_empty() {
-            self.pending_recovery_device = Some(self.connected_device.clone());
+        if self.mask_axes {
+            self.restored = false;
+            self.recovery_unconfirmed = true;
+            if !self.connected_device.is_empty() {
+                self.pending_recovery_device = Some(self.connected_device.clone());
+            }
         }
         self.permission = LivePermission::Masking(Instant::now());
         self.pipe.as_ref().ok_or("KMBox 控制进程未连接")?.message(&serde_json::json!({

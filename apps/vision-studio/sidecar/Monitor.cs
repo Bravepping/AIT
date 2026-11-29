@@ -134,7 +134,15 @@ internal static class MonitorHost
                             break;
 #if KMBOX_AUTO_TRACKING
                         case "auto_enable":
-                            Emit(device.EnableAuto() ? new { kind = "auto_available" } : new { kind = "auto_unavailable" });
+                            int autoMask = KmBox.LeftRight;
+                            string maskText = Value(message, "mask");
+                            if (!string.IsNullOrEmpty(maskText) && (!int.TryParse(maskText, out autoMask) || autoMask < 1 || autoMask > 31))
+                                throw new ArgumentException("无效的自动跟随按键掩码");
+                            bool maskAxes = true;
+                            string maskAxesText = Value(message, "mask_axes");
+                            if (!string.IsNullOrEmpty(maskAxesText) && !bool.TryParse(maskAxesText, out maskAxes))
+                                throw new ArgumentException("无效的物理轴屏蔽设置");
+                            Emit(device.EnableAuto(autoMask, maskAxes) ? new { kind = "auto_available" } : new { kind = "auto_unavailable" });
                             break;
                         case "auto_takeover":
                             int triggerReport;

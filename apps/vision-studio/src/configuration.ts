@@ -20,6 +20,7 @@ export type Profile = {
   referenceY: number
   lostWaitMs: number
   dynamicRange?: number
+  maskAxes: boolean
   motion: { algorithm: 'p' | 'pd'; derivativeMs: [number, number]; predictionMs: number; slowRadiusPx: number; adaptive: boolean;
     acquisitionGain: number; transitionPx: number }
 }
@@ -30,9 +31,10 @@ export const newProfile = (id: number): Profile => ({
   gainX: 1, gainY: 1, invertX: false, invertY: false, maxStep: 24,
   deadZonePx: 2, smoothHalfLifeMs: 12, switchConfirmFrames: 2,
   classRules: Object.fromEntries(classIds.map(id => [id, { threshold: '', priority: 0 }])),
-  maxSpeed: 120, acceleration: 4000, trackingGain: [0.35, 0.35],
+  maxSpeed: 480, acceleration: 4000, trackingGain: [0.35, 0.35],
   referenceX: 50, referenceY: 50,
   lostWaitMs: 120,
+  maskAxes: true,
   motion: { algorithm: 'pd', derivativeMs: [16, 16], predictionMs: 0, slowRadiusPx: 40, adaptive: true,
     acquisitionGain: 2.5, transitionPx: 24 },
 })
@@ -50,6 +52,7 @@ export type Backup = {
 export function migrateProfile(entry: Profile): Profile {
   const defaults = newProfile(entry.id)
   return { ...defaults, ...entry, lostWaitMs: entry.lostWaitMs ?? 0,
+    maskAxes: entry.maskAxes ?? true,
     motion: { ...defaults.motion, ...entry.motion },
     classRules: { ...defaults.classRules, ...entry.classRules },
     maxStep: Math.min(24, Math.max(1, Number(entry.maxStep) || 24)) }
@@ -100,6 +103,7 @@ export function parseBackup(serialized: string): Backup {
       !pair(migrated.trackingGain, finite) || !pair(migrated.motion.derivativeMs, finite) ||
       !['p', 'pd'].includes(migrated.motion.algorithm) || typeof migrated.motion.adaptive !== 'boolean' ||
       [migrated.invertX, migrated.invertY].some((v) => typeof v !== 'boolean') ||
+      typeof migrated.maskAxes !== 'boolean' ||
       (migrated.eventPreview !== undefined && typeof migrated.eventPreview !== 'boolean') ||
       (migrated.dynamicRange !== undefined && !finite(migrated.dynamicRange)) ||
       (migrated.deadZoneAxes !== undefined && !pair(migrated.deadZoneAxes, finite))) throw new Error('方案参数格式有误')

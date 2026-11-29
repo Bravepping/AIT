@@ -10,10 +10,9 @@ use std::{
 const BUTTON_TIMEOUT: Duration = Duration::from_millis(1200);
 const CONFIRMATION_TIMEOUT_MS: u64 = 150;
 const LINK_CONFIRMATION_TIMEOUT_MS: u64 = 1200;
-const LIVE_HOTKEY: u8 = 3;
-const LIVE_INITIAL_RADIUS_PX: f64 = 64.0;
-const LIVE_MAX_SPEED: u16 = 120;
 pub(crate) const FRAME_TIMEOUT_MS: u64 = 150;
+
+fn default_mask_axes() -> bool { true }
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +57,8 @@ pub struct Profile {
     motion: MotionConfig,
     lost_wait_ms: u64,
     dynamic_range_percent: Option<f64>,
+    #[serde(default = "default_mask_axes")]
+    mask_axes: bool,
 }
 
 #[derive(Deserialize)]
@@ -86,7 +87,7 @@ impl Default for Profile {
             max_step: KMBOX_AXIS_LIMIT, dead_zone_px: 0.0, smooth_half_life_ms: 0.0,
             switch_confirm_frames: 2, per_class: BTreeMap::new(), dead_zone_axes: None,
             max_speed: 480, acceleration: 4000, tracking_gain: [0.35, 0.35], calibration_site: None,
-            motion: MotionConfig::default(), lost_wait_ms: 0, dynamic_range_percent: None,
+            motion: MotionConfig::default(), lost_wait_ms: 0, dynamic_range_percent: None, mask_axes: true,
         }
     }
 }
@@ -252,13 +253,10 @@ impl Frame {
         let image = dimensions.map(f64::from);
         let reference = [image[0] * profile.reference_x.unwrap_or(50.0) / 100.0,
             image[1] * profile.reference_y.unwrap_or(50.0) / 100.0];
-        let max_initial_range_px = if dual_stage { LIVE_INITIAL_RADIUS_PX } else { f64::INFINITY };
-        let configured_range = image[0].min(image[1]) * profile.range_percent / 200.0;
-        let range = if profile.dynamic_range_percent.is_some() { configured_range }
-            else { configured_range.min(max_initial_range_px) };
+        let range = image[0].min(image[1]) * profile.range_percent / 200.0;
         let initial_range = profile.dynamic_range_percent.map_or(range, |percent| {
             (image[0].min(image[1]) * percent / 200.0).min(range)
-        }).min(max_initial_range_px);
+        });
         if lock.missing && lock.incumbent.is_some_and(|(_, _, seen)| {
             self.frame_at.saturating_sub(seen) > profile.lost_wait_ms
         }) {
@@ -414,7 +412,7 @@ pub struct AutomationController<D = DryRunDriver> {
     state: AutomationState,
     auto_preview_pending: bool,
     real: Option<RealTracking>,
-    rearm_after_release: Option<u32>,
+    rearm_after_release: Option<(u32, u8)>,
     reason: &'static str,
     active: Option<usize>,
     buttons: u8,
@@ -441,6 +439,8 @@ pub struct AutomationController<D = DryRunDriver> {
 
 struct RealTracking {
     binding: usize,
+    mask: u8,
+    mask_axes: bool,
     armed_frame: u64,
     crop: [u32; 2],
 }
@@ -628,15 +628,15 @@ impl<D: KmBoxDriver> AutomationController<D> {
         {
             return Err("请先确认 KMBox 监控在线，并刷新物理按键报文".into());
         }
-        if self.buttons != 0 { return Err("先松开鼠标按键，再武装真实跟随".into()); }
-        let frame = self.frame.as_ref().ok_or("等待推理结果")?;
         let binding = self.bindings.iter().position(|binding| {
-            !binding.profile.toggle && binding.profile.mask == LIVE_HOTKEY && binding.profile.id == profile_id
-        }).ok_or("请选择一个已启用的左右键按住式方案")?;
+            !binding.profile.toggle && binding.profile.id == profile_id
+        }).ok_or("请选择一个已启用的按住式方案")?;
         let profile = &self.bindings[binding].profile;
-        if profile.enabled_classes.iter().copied().filter(|class| profile.includes(*class)).collect::<HashSet<_>>().len() != 1 {
-            return Err(format!("{}：首轮实机测试请选择一个识别类别", profile.name));
+        if self.buttons & profile.mask != 0 { return Err("先松开该方案的触发按键，再武装真实跟随".into()); }
+        if !profile.enabled_classes.iter().any(|class| profile.includes(*class)) {
+            return Err(format!("{}：请至少选择一个识别类别", profile.name));
         }
+        let frame = self.frame.as_ref().ok_or("等待推理结果")?;
         let valid = profile.calibration_site.as_ref().is_some_and(|site| {
             site.source == self.source_name && !site.source.is_empty() && site.device == self.device && !site.device.is_empty()
                 && site.crop == [frame.width, frame.height]
@@ -646,13 +646,15 @@ impl<D: KmBoxDriver> AutomationController<D> {
                         && measured.is_sign_negative() == invert && (10.0 / measured.abs() - gain).abs() < 0.000001)
         });
         if !valid { return Err(format!("{}：请校准当前 NDI 源和裁剪尺寸", profile.name)); }
-        let real = RealTracking { binding, armed_frame: frame.sequence, crop: [frame.width, frame.height] };
-        self.movement.driver.start_live()?;
+        let mask = profile.mask;
+        let mask_axes = profile.mask_axes;
+        let real = RealTracking { binding, mask, mask_axes, armed_frame: frame.sequence, crop: [frame.width, frame.height] };
+        self.movement.driver.start_live(mask, mask_axes)?;
         self.auto_preview_pending = false;
         self.reset_activation();
         self.real = Some(real);
         self.state = AutomationState::Armed;
-        self.reason = "真实跟随已武装，等待按下左右键组合";
+        self.reason = "真实跟随已武装，等待按下热键";
         Ok(self.snapshot())
     }
 
@@ -684,7 +686,7 @@ impl<D: KmBoxDriver> AutomationController<D> {
 
     fn held_mask(&self) -> Option<u8> {
         self.active.and_then(|index| self.bindings.get(index)).filter(|binding| !binding.profile.toggle)
-            .map(|binding| if self.real.is_some() { LIVE_HOTKEY } else { binding.profile.mask })
+            .map(|binding| binding.profile.mask)
     }
 
     fn confirmed_hold(&self) -> bool {
@@ -828,23 +830,27 @@ impl<D: KmBoxDriver> AutomationController<D> {
     }
 
     fn live_buttons(&mut self) -> Option<Value> {
-        if self.buttons & LIVE_HOTKEY != LIVE_HOTKEY {
+        let (real_binding, real_mask, mask_axes) = {
+            let real = self.real.as_ref()?;
+            (real.binding, real.mask, real.mask_axes)
+        };
+        if self.buttons & real_mask != real_mask {
             let active = self.active?;
             let profile_id = self.bindings[active].profile.id;
-            self.stop(AutomationState::Stopped, "组合键已松开，等待确认解除物理 X/Y 屏蔽");
-            self.rearm_after_release = Some(profile_id);
+            let reason = if mask_axes { "热键已松开，等待确认解除物理 X/Y 屏蔽" } else { "热键已松开" };
+            self.stop(AutomationState::Stopped, reason);
+            self.rearm_after_release = Some((profile_id, real_mask));
             return Some(self.snapshot());
         }
         if self.active.is_some() { return None; }
         let (report, at_ms) = self.physical_report?;
         let real = self.real.as_mut()?;
-        self.active = Some(real.binding);
-        self.lock.waiting = true;
+        self.active = Some(real_binding);
         if let Some(frame) = &self.frame { real.armed_frame = frame.sequence; }
-        if let Err(reason) = self.movement.driver.take_over(HeldInput { mask: LIVE_HOTKEY, report, at_ms }) {
+        if let Err(reason) = self.movement.driver.take_over(HeldInput { mask: real_mask, report, at_ms }) {
             return Some(self.stop(AutomationState::Fault, reason));
         }
-        self.reason = "等待 KMBox 屏蔽物理 X/Y 应答";
+        self.reason = if mask_axes { "等待 KMBox 屏蔽物理 X/Y 应答" } else { "等待 KMBox 接管确认" };
         Some(self.snapshot())
     }
 
@@ -878,9 +884,9 @@ impl<D: KmBoxDriver> AutomationController<D> {
     }
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Option<Value> {
-        if let Some(profile_id) = self.rearm_after_release {
+        if let Some((profile_id, mask)) = self.rearm_after_release {
             if let Some(reason) = self.blocker() { return Some(self.stop(AutomationState::Fault, reason)); }
-            if self.buttons == 0 && self.movement.driver.can_arm_live() {
+            if (self.buttons & mask) == 0 && self.movement.driver.can_arm_live() {
                 self.rearm_after_release = None;
                 return Some(self.arm_real(profile_id).unwrap_or_else(|_| {
                     self.stop(AutomationState::Fault, "KMBox 未能重新武装，请重新开始真实跟随")
@@ -924,7 +930,7 @@ impl<D: KmBoxDriver> AutomationController<D> {
                     self.candidate = Some((timestamp, intent));
                     return;
                 }
-                let maximum = binding.profile.max_speed.min(LIVE_MAX_SPEED);
+                let maximum = binding.profile.max_speed;
                 let speed = if intent.control_phase == Some(MotionPhase::Acquisition) { maximum }
                     else { binding.profile.motion.speed(intent.offset[0].hypot(intent.offset[1]), maximum) };
                 self.movement.offer_live(timestamp, intent.sequence, intent.relative_f64, Instant::now(), held,
@@ -936,22 +942,19 @@ impl<D: KmBoxDriver> AutomationController<D> {
             self.state = AutomationState::Running;
             self.reason = if self.real.is_some() { "真实跟随" } else { "Dry Run" };
         } else {
-            if self.real.is_some() && self.active.is_some() && self.movement.driver.axes_taken()
-                && (previously_locked || self.lock.challenger.is_none())
-            {
-                self.stop(AutomationState::Fault, if previously_locked { "锁定目标已丢失，请重新武装" } else { NO_TARGET });
-                return;
-            }
-            self.reason = if self.real.is_some() && !self.movement.driver.axes_taken() { "等待 KMBox 屏蔽物理 X/Y 应答" }
-                else if self.active.is_none() { "等待物理热键" }
-                else if self.lock.waiting {
-                    if self.lock.incumbent.is_some() || self.lock.missing || previously_locked {
-                        "锁定目标已离开，等待确认新目标"
-                    } else {
-                        "正在连续确认初始目标"
-                    }
+            self.reason = if let Some(real) = self.real.as_ref().filter(|_| !self.movement.driver.axes_taken()) {
+                if real.mask_axes { "等待 KMBox 屏蔽物理 X/Y 应答" } else { "等待 KMBox 接管确认" }
+            } else if self.active.is_none() {
+                "等待物理热键"
+            } else if self.lock.waiting {
+                if self.lock.incumbent.is_some() || self.lock.missing || previously_locked {
+                    "锁定目标已离开，等待确认新目标"
+                } else {
+                    "正在连续确认初始目标"
                 }
-                else { NO_TARGET };
+            } else {
+                NO_TARGET
+            };
             self.clear_candidate();
             self.state = AutomationState::Armed;
         }

@@ -22,6 +22,7 @@ if (!Array.isArray(profiles.value) || !profiles.value.length) profiles.value = [
 profiles.value = profiles.value.map(migrateProfile)
 const selection = ref(saved('vision-v17-selection', profiles.value[0]!.id))
 const profile = computed(() => profiles.value.find((entry) => entry.id === selection.value) ?? profiles.value[0]!)
+const profileKeys = computed(() => pointerKeys.filter((_, index) => profile.value.mask & (1 << index)).join(' + '))
 const enabledClasses = ref(saved('vision-v11-enabled-classes', [...classIds]))
 const preferencesKey = 'vision-v13-settings'
 const preferences = saved<Preferences>(preferencesKey, {
@@ -88,8 +89,7 @@ const rangeDiagram = computed(() => {
   const [width, height] = item?.dimensions ?? [stream.value?.width ?? 0, stream.value?.height ?? 0]
   if (!width || !height) return null
   const [x, y] = item?.reference ?? [width * profile.value.referenceX / 100, height * profile.value.referenceY / 100]
-  const configuredRadius = Math.min(width, height) * (profile.value.dynamicRange ?? profile.value.rangePercent) / 200
-  const radius = item?.range_px ?? (controlMode.value === 'real' ? Math.min(configuredRadius, 64) : configuredRadius)
+  const radius = item?.range_px ?? Math.min(width, height) * (profile.value.dynamicRange ?? profile.value.rangePercent) / 200
   return {
     aspectRatio: `${width} / ${height}`,
     ring: { left: `${x / width * 100}%`, top: `${y / height * 100}%`,
@@ -137,11 +137,9 @@ const realStartBlocked = computed(() => {
   const item = profile.value
   if (!item.enabled || item.mask === 0 || item.mode !== 'hold')
     return '请在热键管理中选择一个已启用的「按住执行」方案。'
-  if (item.mask !== 3)
-    return '当前实机测试仅支持「左键 + 右键」组合方案，请在热键管理中选择或设置左右键。'
   const allowed = enabledClasses.value.filter((id) =>
     item.scope === 'all' || (item.scope === 'single' ? id === item.single : item.classes.includes(id)))
-  if (new Set(allowed).size !== 1) return '首轮测试需要在目标识别中为当前方案选择一个类别。'
+  if (allowed.length === 0) return '请在目标识别中至少为当前方案选择一个类别。'
   if (kmBox.value?.xy_status === 'restoring') return '请等待 KMBox 确认解除物理 X/Y 屏蔽。'
   return ''
 })
@@ -489,7 +487,7 @@ function profilePayload(entries: Profile[], classes: number[]) {
     gain_x: entry.gainX, gain_y: entry.gainY, invert_x: entry.invertX, invert_y: entry.invertY, max_step: entry.maxStep,
     dead_zone_px: entry.deadZonePx, smooth_half_life_ms: entry.smoothHalfLifeMs,
     switch_confirm_frames: entry.switchConfirmFrames,
-    lost_wait_ms: entry.lostWaitMs, dynamic_range_percent: entry.dynamicRange,
+    lost_wait_ms: entry.lostWaitMs, dynamic_range_percent: entry.dynamicRange, mask_axes: entry.maskAxes,
     per_class: Object.fromEntries(Object.entries(entry.classRules).map(([id, rule]) => [id, {
       threshold: (rule.threshold === '' ? entry.confidence : rule.threshold) / 100,
       priority: rule.priority, anchor: rule.anchor,
@@ -633,9 +631,10 @@ async function armReal() {
     const lostConnection = () => !workReady.value && '设备连接已中断，请重新开始。'
     await waitForStartup(() => lostConnection() || !!inference.value?.runs,
       10000, '没有收到推理结果，请检查 NDI 画面和模型。', request.signal)
+    const mask = profile.value.mask
     const freshRelease = () => {
       const current = kmBox.value
-      if (!current?.report_at_ms || !current.reports || current.buttons !== 0 || current.age_ms < 0) return false
+      if (!current?.report_at_ms || !current.reports || current.buttons < 0 || (current.buttons & mask) !== 0 || current.age_ms < 0) return false
       const elapsed = Date.now() - current.report_at_ms
       return elapsed >= 0 && elapsed <= 1200 && current.age_ms <= 1200
     }
@@ -1176,6 +1175,9 @@ onUnmounted(() => { pendingRealStart?.abort() })
             </select>
           </label>
           <p v-if="(profile.mask & 3) === 3" class="status">左键和右键须同时按住，松开任一键即结束触发。</p>
+          <p v-else-if="profile.mode === 'hold'" class="status">按住已选物理按键触发跟随，松开即停止。</p>
+          <label v-if="!holdDiagnostics && profile.mode === 'hold'" class="key-chip"><input v-model="profile.maskAxes" type="checkbox" />真实跟随时屏蔽物理 X/Y 移动</label>
+          <p v-if="!holdDiagnostics && profile.mode === 'hold'" class="status">{{ profile.maskAxes ? '已开启物理 X/Y 屏蔽：按住热键期间设备 A 只响应 AI 位移，松手自动恢复。' : '未屏蔽物理 X/Y：按住热键期间手移鼠标与 AI 位移将叠加生效。' }}</p>
           <label v-if="!holdDiagnostics && profile.mode === 'hold'" class="key-chip"><input v-model="profile.eventPreview" type="checkbox" />Dry Run 按事件保持候选</label>
           <p v-if="!holdDiagnostics && profile.mode === 'hold' && profile.eventPreview" class="status">启动后条件就绪即等待热键，松键后继续等待下一次按下。若松键报文丢失，点击「停止跟随」。</p>
         </section>
@@ -1221,7 +1223,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
               <input v-model.number="profile.dynamicRange" type="number" min="1" :max="profile.rangePercent" />
             </label>
             <label>切换目标确认帧数<input v-model.number="profile.switchConfirmFrames" type="number" min="1" max="8" /></label>
-            <label>Dry Run 遮挡等待（ms）<input v-model.number="profile.lostWaitMs" type="number" min="0" max="500" /></label>
+            <label>目标遮挡等待（ms）<input v-model.number="profile.lostWaitMs" type="number" min="0" max="500" /></label>
             <label>锁定点水平偏移 (%)<input v-model.number="profile.anchorX" type="number" min="-50" max="50" /></label>
             <label>锁定点垂直偏移 (%)<input v-model.number="profile.anchorY" type="number" min="-50" max="50" /></label>
             <label>原始 NDI 准星 X (%)<input v-model.number="profile.referenceX" type="number" min="0" max="100" /></label>
@@ -1264,10 +1266,10 @@ onUnmounted(() => { pendingRealStart?.abort() })
           <p v-if="controlMode === 'dry_run'" class="status">此模式只计算候选位移。</p>
           <div v-if="controlMode === 'real'" class="real-start-panel">
             <h3>当前方案 · {{ profile.name }}</h3>
-            <p class="status">按住左右键触发，松开任意一键停止。首轮上限 120 单位/秒，起始半径最多 64 NDI 像素。</p>
+            <p class="status">按住 {{ profileKeys || '所选热键' }} 触发，松开即停止 · {{ profile.maskAxes ? '屏蔽物理 X/Y' : '保留物理 X/Y 手移叠加' }}。</p>
             <p v-if="realStartBlocked" id="real-start-blocked" class="status fault">{{ realStartBlocked }}</p>
-            <p v-else-if="waitingForRelease" class="status" role="status">正在等新鲜的松键报文。请松开设备 A 的鼠标按键，必要时轻动一下鼠标。</p>
-            <p v-else class="status" role="status">{{ dryRun.mode === 'real' ? dryRun.reason : '开始后，看到等待组合键的提示再按下。' }}</p>
+            <p v-else-if="waitingForRelease" class="status" role="status">正在等新鲜的松键报文。请松开当前方案的触发按键，必要时轻动一下鼠标。</p>
+            <p v-else class="status" role="status">{{ dryRun.mode === 'real' ? dryRun.reason : '开始后，看到等待热键的提示再按下。' }}</p>
             <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
             <p v-if="reusableCalibration && dryRun.mode !== 'real'" class="status">若设备 A 的桌面仍为 {{ reusableCalibration.desktop?.join(' × ') }}，可直接使用之前的校准。</p>
             <div class="button-group">

@@ -28,7 +28,6 @@ namespace VisionHardwareCheck
         const uint MoveCommand = 0xaede7345;
 #endif
 #if KMBOX_AUTO_TRACKING
-        const int AutoHotkey = LeftRight;
         const uint MaskMouseCommand = 0x23234343;
         const uint MouseAxes = (1u << 5) | (1u << 6);
 #endif
@@ -85,6 +84,8 @@ namespace VisionHardwareCheck
 #if KMBOX_AUTO_TRACKING
         volatile bool autoAllowed;
         volatile bool autoHold;
+        int autoHotkey = LeftRight;
+        bool autoMaskAxes = true;
         bool pendingAuto;
         uint mouseMask;
         long lastLink = -1;
@@ -352,14 +353,19 @@ namespace VisionHardwareCheck
 #endif
 
 #if KMBOX_AUTO_TRACKING
-        internal bool EnableAuto()
+        internal bool EnableAuto(int mask, bool maskAxes)
         {
+            if (mask < 1 || mask > 31) return false;
             lock (commands)
             {
                 var current = Current;
                 if (closing || closeRequested || halted || busy || pending != null || autoAllowed ||
-                    axisStatus != "restored" || !current.CanMove || current.Buttons != 0)
+                    axisStatus != "restored" || !current.Connected || !current.Monitoring ||
+                    current.Age < 0 || current.Age > ReportTimeoutMs || current.Buttons < 0 ||
+                    (current.Buttons & mask) != 0)
                     return false;
+                autoHotkey = mask;
+                autoMaskAxes = maskAxes;
                 autoAllowed = true;
                 return true;
             }
@@ -383,7 +389,8 @@ namespace VisionHardwareCheck
             lock (commands)
             {
                 if (!autoAllowed || autoHold || halted || closing || closeRequested || pending != null ||
-                    axisStatus != "restored" || !Current.Connected || !Current.Monitoring) return false;
+                    (autoMaskAxes ? axisStatus != "restored" : axisStatus == "recovery_pending") ||
+                    !Current.Connected || !Current.Monitoring) return false;
                 int version = stopVersion;
                 autoHold = true;
                 pendingAuto = true;
@@ -392,10 +399,24 @@ namespace VisionHardwareCheck
                     try
                     {
                         DrainReports();
+                        bool holdValid = autoAllowed && version == stopVersion && PhysicalHold(autoHotkey, number, reportAtMs);
+                        if (!autoMaskAxes)
+                        {
+                            if (!holdValid)
+                            {
+                                StopAuto();
+                                outcome("cancelled");
+                                return;
+                            }
+                            UpdateCombo();
+                            Publish();
+                            outcome(autoAllowed && version == stopVersion ? "acknowledged" : "cancelled");
+                            return;
+                        }
                         axisStatus = "masking";
                         uint flags = mouseMask | MouseAxes;
                         if (!Exchange("屏蔽物理 X/Y", MaskMouseCommand, flags, null, 200, false,
-                            () => autoAllowed && version == stopVersion && PhysicalHold(AutoHotkey, number, reportAtMs)))
+                            () => autoAllowed && version == stopVersion && PhysicalHold(autoHotkey, number, reportAtMs)))
                         {
                             axisStatus = "restored";
                             StopAuto();
@@ -454,7 +475,7 @@ namespace VisionHardwareCheck
         internal bool MoveHeld(int x, int y, long id, long expiresAtMs, int mask, int number, long reportAtMs, Action<string> outcome)
         {
 #if KMBOX_AUTO_TRACKING
-            if (mask != AutoHotkey || !autoAllowed || axisStatus != "masked") return false;
+            if (mask != autoHotkey || !autoAllowed || (autoMaskAxes ? axisStatus != "masked" : axisStatus == "recovery_pending")) return false;
             var current = Current;
             bool linkHeld = current.HoldLatched;
 #else
@@ -467,7 +488,8 @@ namespace VisionHardwareCheck
             return QueueRelative(x, y, 24, clock.ElapsedMilliseconds + (expiresAtMs - utc), () =>
             {
 #if KMBOX_AUTO_TRACKING
-                if (!autoAllowed || axisStatus != "masked" || EpochMs(PreciseUtcNow()) - EpochMs(linkAt) > ReportTimeoutMs) return false;
+                if (!autoAllowed || (autoMaskAxes ? axisStatus != "masked" : axisStatus == "recovery_pending") ||
+                    EpochMs(PreciseUtcNow()) - EpochMs(linkAt) > ReportTimeoutMs) return false;
 #endif
                 return EpochMs(PreciseUtcNow()) < expiresAtMs && PhysicalHold(mask, number, reportAtMs);
             }, outcome, id);
@@ -506,8 +528,9 @@ namespace VisionHardwareCheck
 #if KMBOX_AUTO_TRACKING
                 if (id != 0)
                 {
-                    if (!autoAllowed || axisStatus != "masked" || !current.Connected || !current.Monitoring ||
-                        current.Buttons < 0 || (!current.HoldLatched && current.Age > ReportTimeoutMs)) return false;
+                    if (!autoAllowed || (autoMaskAxes && axisStatus != "masked") || axisStatus == "recovery_pending" ||
+                        !current.Connected || !current.Monitoring || current.Buttons < 0 ||
+                        (!current.HoldLatched && current.Age > ReportTimeoutMs)) return false;
                 }
                 else
 #endif
@@ -732,10 +755,11 @@ namespace VisionHardwareCheck
 #endif
             bool both = (buttons & LeftRight) == LeftRight;
 #if KMBOX_AUTO_TRACKING
-            if (autoAllowed && autoHold && (!heldFresh || !both))
+            bool hotkeyDown = (buttons & autoHotkey) == autoHotkey;
+            if (autoAllowed && autoHold && (!heldFresh || !hotkeyDown))
             {
                 StopAuto();
-                log(heldFresh ? "组合键已松开，真实跟随许可已撤销" : "KMBox 连接应答或物理报文已过期，真实跟随许可已撤销，请重新武装");
+                log(heldFresh ? "热键已松开，真实跟随许可已撤销" : "KMBox 连接应答或物理报文已过期，真实跟随许可已撤销，请重新武装");
             }
 #endif
             bool eligible = heldFresh && !halted && !closing;

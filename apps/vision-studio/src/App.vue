@@ -8,8 +8,16 @@ import { classIds, newProfile, migrateProfile, makeBackup, parseBackup, crosshai
 
 const engineOptions = engines
 const holdDiagnostics = import.meta.env.VITE_KMBOX_HOLD_DIAGNOSTICS === '1'
-const pages = ['总览', '设备连接', '推理设置', '热键管理', '目标识别', '鼠标控制', '运行日志'] as const
-const page = ref<typeof pages[number]>('总览')
+const pages = ['总览', '设备与推理', '方案配置', '准星与校准', '运行日志'] as const
+type Page = typeof pages[number]
+const page = ref<Page>('总览')
+const pageDescriptions: Record<Page, string> = {
+  '总览': '实机画面预览、一键启停与真实/只读跟随遥测驾驶舱',
+  '设备与推理': '配置设备 A 视频源、KMBox NET 硬件链路与 ONNX 推理后端',
+  '方案配置': '一站管理多套热键方案的触发按键、目标筛选与移动曲线参数',
+  '准星与校准': '配置准星颜色防误锁检测，以及 KMBox 桌面像素单步校准',
+  '运行日志': '实时筛选推理性能记录、异常故障停机诊断与日志导出',
+}
 const pointerKeys = ['左键', '右键', '中键', 'Mouse4', 'Mouse5']
 const previewRates = [5, 10, 15, 30, 60]
 type Source = { name: string; url: string; key: string }
@@ -55,7 +63,7 @@ const observedX = ref<number | ''>('')
 const observedY = ref<number | ''>('')
 const desktopWidth = ref<number | ''>('')
 const desktopHeight = ref<number | ''>('')
-const controlMode = ref<'dry_run' | 'calibration' | 'real'>('dry_run')
+const logFilter = ref<'all' | 'error'>('all')
 const startOnOpen = ref(saved('vision-start-on-open', false))
 const startingWork = ref(false)
 const startupIssues = ref<string[]>([])
@@ -92,12 +100,15 @@ const streamLabel = ref('未连接 NDI')
 const stream = shallowRef<Stream | null>(null)
 const rangeDiagram = computed(() => {
   const item = candidate.value
-  const [width, height] = item?.dimensions ?? [stream.value?.width ?? 0, stream.value?.height ?? 0]
-  if (!width || !height) return null
+  const rawW = item?.dimensions?.[0] ?? stream.value?.width ?? 0
+  const rawH = item?.dimensions?.[1] ?? stream.value?.height ?? 0
+  const hasLiveDims = rawW > 0 && rawH > 0
+  const [width, height] = hasLiveDims ? [rawW, rawH] : [640, 640]
   const [x, y] = item?.reference ?? [width * profile.value.referenceX / 100, height * profile.value.referenceY / 100]
   const radius = item?.range_px ?? Math.min(width, height) * (profile.value.dynamicRange ?? profile.value.rangePercent) / 200
   return {
     aspectRatio: `${width} / ${height}`,
+    offlineFallback: !hasLiveDims,
     ring: { left: `${x / width * 100}%`, top: `${y / height * 100}%`,
       width: `${2 * radius / width * 100}%`, height: `${2 * radius / height * 100}%` },
     anchor: item ? { left: `${item.normalized[0] * 100}%`, top: `${item.normalized[1] * 100}%` } : null,
@@ -227,6 +238,34 @@ const modelAverage = computed(() => {
   const stats = inference.value
   return stats?.warm_samples !== undefined ? stats.model_avg : stats?.average
 })
+const ndiHealth = computed(() => {
+  if (streamState.value === 'live') return { tone: 'ok', text: stream.value?.width ? `${stream.value.width}×${stream.value.height}` : '已连接' }
+  if (streamState.value === 'connecting') return { tone: 'warn', text: '连接中' }
+  if (streamState.value === 'lost') return { tone: 'bad', text: '断流' }
+  if (streamState.value === 'error') return { tone: 'bad', text: '异常' }
+  return { tone: 'idle', text: '未连接' }
+})
+const engineHealth = computed(() => {
+  if (activeEngine.value) return { tone: 'ok', text: activeEngine.value }
+  if (loadingModel.value) return { tone: 'warn', text: '加载中' }
+  if (modelStatus.value !== '模型未加载') return { tone: 'bad', text: '异常' }
+  return { tone: 'idle', text: '未加载' }
+})
+const kmboxHealth = computed(() => {
+  if (kmBox.value?.halted) return { tone: 'bad', text: '已锁止' }
+  if (kmBox.value?.monitoring) return { tone: 'ok', text: '监控中' }
+  if (kmBox.value?.connected) return { tone: 'warn', text: '已连接' }
+  return { tone: 'idle', text: '未连接' }
+})
+const dryRunTone = computed(() => {
+  if (dryRun.value.state === 'Fault') return 'bad'
+  if (dryRun.value.state === 'Running') return 'ok'
+  if (dryRun.value.armed || dryRun.value.state === 'Ready') return 'warn'
+  return 'idle'
+})
+const errorLogCount = computed(() => logs.value.filter(entry => entry.level === 'error').length)
+const visibleLogs = computed(() => (logFilter.value === 'error'
+  ? logs.value.filter(entry => entry.level === 'error') : logs.value).slice(-200).reverse())
 
 function format(value: number | null | undefined, precision = 1) {
   return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(precision) : '—'
@@ -414,7 +453,7 @@ function finishCrosshairSample(message: string, returnToSettings = true) {
   crosshairSampling.value = null
   crosshairSampleMessage.value = message
   if (ready.value) void setPreview(sampling.previousPreviewRate)
-  if (returnToSettings) page.value = '目标识别'
+  if (returnToSettings) page.value = '准星与校准'
 }
 
 async function sampleFromPreview(event: MouseEvent) {
@@ -701,7 +740,6 @@ async function applyConfiguration(serialized: string) {
   if (streamState.value !== 'idle' && next.source !== existing.preferences.source) await changeStream(null)
   localStorage.setItem('vision-v17-previous-backup', previous)
   previousBackup.value = JSON.parse(previous)
-  controlMode.value = 'dry_run'
   profiles.value = backup.profiles
   enabledClasses.value = backup.enabledClasses
   selection.value = backup.selection
@@ -804,8 +842,7 @@ async function armReal() {
 }
 
 function startRealFromOverview() {
-  page.value = '鼠标控制'
-  controlMode.value = 'real'
+  page.value = '总览'
   void armReal()
 }
 
@@ -1036,10 +1073,6 @@ watch(() => [profile.value.id, profile.value.calibration] as const, ([, measurem
   desktopHeight.value = measurement?.desktop?.[1] ?? ''
 }, { immediate: true })
 
-watch(controlMode, (mode) => {
-  if (mode !== 'real' && (dryRun.value.mode === 'real' || realArming.value)) void setDryRun(false)
-})
-
 watch([profiles, enabledClasses], () => {
   pendingRealStart?.abort()
   controlsRevision++
@@ -1053,7 +1086,7 @@ watch(selection, (id) => {
   localStorage.setItem('vision-v17-selection', JSON.stringify(id))
 })
 watch(page, (current) => {
-  if (current !== '鼠标控制') pendingRealStart?.abort()
+  if (current !== '总览') pendingRealStart?.abort()
   if (current !== '总览' && crosshairSampling.value) finishCrosshairSample('', false)
 })
 watch(streamState, (state) => {
@@ -1082,155 +1115,278 @@ onUnmounted(() => { pendingRealStart?.abort() })
 
 <template>
   <header class="topbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>NDI Vision Control <small>{{ holdDiagnostics ? 'KMBox 长按专项' : 'V1.8 双阶段实机测试' }}</small></div>
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span>NDI Vision Control</span>
+      <span class="version-tag">{{ holdDiagnostics ? 'KMBox 长按专项' : 'V1.8' }}</span>
+    </div>
     <div class="top-actions">
-      <div class="process-state"><span class="dot" :class="workerState"></span>
-        {{ workReady ? '设备 B · 视频与监控就绪' : ready ? '设备 B · 等待开始工作' : workerState === 'starting' ? '启动推理进程' : '推理进程不可用' }}
+      <div class="health-strip" role="group" aria-label="系统实时状态">
+        <button type="button" class="health-pill" @click="page = '设备与推理'">
+          <span class="dot" :class="ndiHealth.tone"></span>
+          <span>NDI</span>
+          <strong>{{ ndiHealth.text }}</strong>
+        </button>
+        <button type="button" class="health-pill" @click="page = '设备与推理'">
+          <span class="dot" :class="engineHealth.tone"></span>
+          <span>推理</span>
+          <strong>{{ engineHealth.text }}</strong>
+        </button>
+        <button type="button" class="health-pill" @click="page = '设备与推理'">
+          <span class="dot" :class="kmboxHealth.tone"></span>
+          <span>KMBox</span>
+          <strong>{{ kmboxHealth.text }}</strong>
+        </button>
       </div>
-      <button class="button danger" type="button" @click="setDryRun(false)">停止跟随</button>
+      <button class="button compact danger" type="button" @click="setDryRun(false)">停止跟随</button>
     </div>
   </header>
 
   <div class="shell">
     <nav class="navigation" aria-label="主导航">
+      <div class="nav-caption">工作区</div>
       <button v-for="item in pages" :key="item" type="button" :class="{ selected: page === item }"
-        :aria-current="page === item ? 'page' : undefined" @click="page = item">{{ item }}</button>
+        :aria-current="page === item ? 'page' : undefined" @click="page = item">
+        <span>{{ item }}</span>
+        <span v-if="item === '运行日志' && errorLogCount" class="nav-count">{{ errorLogCount }}</span>
+      </button>
     </nav>
+
     <main class="workspace">
-      <div class="intro">
-        <h1>{{ page }}</h1>
-        <div v-if="activeEngine" class="engine-active"><span class="dot ready"></span> {{ activeEngine }}</div>
-      </div>
-      <div v-if="workerError" class="error-box" role="alert">
-        {{ workerError }}
-        <button class="button" type="button" @click="launch">重启进程</button>
-      </div>
-
-      <div v-if="page === '总览'" class="overview">
-        <section class="card work-setup" aria-label="快捷启动">
-          <div class="work-setup-main">
-            <div>
-              <h2>{{ startingWork ? '正在启动' : workReady ? '视频、推理和盒子监控已就绪' : '开始工作' }}</h2>
-              <p>{{ workReady ? (holdDiagnostics ? '可启用只读测试，查看位移候选。' : '可以开始真实跟随或查看位移候选。') : '使用已保存的设置，接收 NDI、加载模型并开启盒子监控。' }}</p>
-              <p v-if="!holdDiagnostics && dryRun.mode !== 'real' && realStartBlocked" class="status" role="status">{{ realStartBlocked }}</p>
-              <p v-if="!holdDiagnostics && enabledToggleProfiles.length" class="status">按键切换方案仅用于只读测试，不参与真实跟随待命。</p>
-            </div>
-            <div class="button-group">
-              <button v-if="!holdDiagnostics" class="button primary" type="button"
-                :disabled="!ready || startingWork || realArming || configBusy || !!realStartBlocked || dryRun.mode === 'real'" @click="startRealFromOverview">开始真实跟随</button>
-              <button class="button" type="button" :disabled="!ready || startingWork || workReady || configBusy" @click="startWork">
-                {{ startingWork ? '正在启动…' : workReady ? '推理和监控已启动' : '仅启动推理和监控' }}
-              </button>
-            </div>
-          </div>
-          <label class="work-start-on-open"><input v-model="startOnOpen" type="checkbox" />打开软件时自动启动推理和监控</label>
-          <div v-if="startupIssues.length" aria-live="polite">
-            <p v-for="issue in startupIssues" :key="issue" class="status fault">{{ issue }}</p>
-          </div>
-          <label v-if="!startingWork && streamState !== 'live' && sourceOptions.length && startupIssues.length" class="work-source">
-            设备 A 的视频源
-            <select v-model="startupSource">
-              <option value="">使用已保存的视频源</option>
-              <option v-for="source in sourceOptions" :key="source.key" :value="source.name">{{ source.name }}</option>
-            </select>
-          </label>
-        </section>
-        <section class="card preview">
-          <div class="preview-toolbar">
-            <h2>NDI 预览</h2>
-            <button class="button" type="button" :disabled="!ready" :aria-pressed="previewRate > 0"
-              @click="setPreview(previewRate ? 0 : preferredPreview)">{{ previewRate ? '关闭预览' : '开启预览' }}</button>
-            <label class="preview-label" for="preview-rate">帧率上限</label>
-            <select id="preview-rate" v-model.number="preferredPreview">
-              <option v-for="rate in previewRates" :key="rate" :value="rate">{{ rate }} FPS</option>
-            </select>
-          </div>
-          <div v-if="crosshairSampling" class="button-group">
-            <p class="status" role="status">{{ crosshairSampleMessage || '点击 NDI 画面中的准星像素。' }}</p>
-            <button type="button" class="button" @click="finishCrosshairSample('')">取消取色</button>
-          </div>
-          <div class="video-surface">
-            <button v-if="previewImage && crosshairSampling" class="color-sample-surface" type="button"
-              :disabled="crosshairSampling.request !== null" aria-label="从 NDI 画面取色，键盘激活时取画面中心"
-              @click="sampleFromPreview">
-              <img :src="previewImage" alt="原始 NDI 画面预览" />
-            </button>
-            <img v-else-if="previewImage" :src="previewImage" alt="当前 NDI 推理预览" />
-            <p v-else>{{ previewRate ? '等待预览画面' : '预览已关闭' }}</p>
-          </div>
-          <dl class="video-metrics">
-            <div><dt>分辨率</dt><dd>{{ resolution }}</dd></div>
-            <div><dt>输入帧率</dt><dd>{{ format(stream?.fps) }} <span>FPS</span></dd></div>
-            <div><dt>SDK 丢帧</dt><dd>{{ stream?.dropped ?? '—' }}</dd></div>
-            <div><dt>预览输出</dt><dd>{{ previewFrames }} <span>帧</span></dd></div>
-          </dl>
-        </section>
-        <div class="configuration">
-          <section class="card">
-            <h2>连接状态</h2>
-            <dl class="state-list">
-              <div><dt>设备 A</dt><dd>{{ streamLabel }}</dd></div>
-              <div><dt>推理</dt><dd>{{ modelStatus }}</dd></div>
-              <div><dt>KMBox</dt><dd>{{ kmBox?.monitor ?? '监控已关闭' }}</dd></div>
-            </dl>
-            <button class="button" type="button" @click="page = '设备连接'">设备连接</button>
-          </section>
-          <section class="card">
-            <h2>{{ holdDiagnostics ? '只读测试' : dryRun.mode === 'real' ? '真实跟随已开启' : '真实跟随未开启' }}</h2>
-            <p v-if="dryRun.mode !== 'real' && dryRun.armed" class="status">当前在只读测试中，候选位移不会移动鼠标。</p>
-            <p class="status" :class="{ fault: dryRun.state === 'Fault' }">{{ stateNames[dryRun.state] }} · {{ dryRun.reason }}</p>
-            <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
-            <p class="status">准星 · {{ crosshairStatus }}</p>
-            <ul v-if="armedProfiles.length" class="standby-list" aria-label="真实跟随待命方案">
-              <li v-for="entry in armedProfiles" :key="entry.id" class="key-chip" :class="{ down: dryRun.profile_id === entry.id }"
-                :aria-current="dryRun.profile_id === entry.id ? 'true' : undefined">
-                <strong>{{ entry.name }}</strong> · {{ profileKeys(entry.mask) }} · {{ entry.maskAxes ? '屏蔽 X/Y' : '保留 X/Y' }}
-                · {{ crosshair.enabled && entry.useCrosshairCheck ? '准星门控开启' : '准星门控关闭' }}
-              </li>
-            </ul>
-            <div class="readout">{{ candidate ? candidate.relative.join(' , ') : '—' }}</div>
-            <p class="status">{{ dryRun.profile_name || '等待启用方案的热键' }} · {{ dryRun.mode === 'real' ? '计算位移' : '只读候选位移' }} dx / dy</p>
-            <p v-if="dryRun.hold_confirmed" class="status">设备 A 持键确认有效</p>
-            <p v-if="dryRun.event_hold_age_ms != null" class="status">按上次事件保持 · 距按键报文 {{ (dryRun.event_hold_age_ms / 1000).toFixed(1) }} 秒</p>
-            <div class="button-group">
-              <button class="button" type="button" :disabled="!workReady || startingWork || dryRun.armed || dryRun.mode === 'real'" @click="setDryRun(true)">只计算位移</button>
-              <button class="button" type="button" :disabled="!dryRun.armed && dryRun.mode !== 'real'" @click="setDryRun(false)">停止</button>
-            </div>
-            <p v-if="dryError || profileError" class="status fault" role="alert">{{ dryError || profileError }}</p>
-          </section>
+      <div class="page-head">
+        <div class="page-head-titles">
+          <h1>{{ page }}</h1>
+          <p class="page-subtitle">{{ pageDescriptions[page] }}</p>
         </div>
-        <section class="card performance">
-          <h2>实时性能</h2>
-          <dl class="performance-metrics">
-            <div><dt>推理帧率</dt><dd>{{ format(inference?.inference_fps ?? inference?.fps) }} <span>FPS</span></dd></div>
-            <div><dt>模型平均延迟</dt><dd>{{ format(modelAverage, 2) }} <span>ms</span></dd></div>
-            <div><dt>接收至坐标平均</dt><dd>{{ format(inference?.receiver_avg, 2) }} <span>ms</span></dd></div>
-            <div><dt>接收至坐标 P95</dt><dd>{{ format(inference?.receiver_p95, 2) }} <span>ms</span></dd></div>
-            <div><dt>接收至坐标 P99</dt><dd>{{ format(inference?.receiver_p99, 2) }} <span>ms</span></dd></div>
-            <div><dt>NDI 等帧</dt><dd>{{ format(stream?.ndi_capture_wait_avg, 2) }} <span>ms</span></dd></div>
-            <div><dt>NDI 帧复制</dt><dd>{{ format(stream?.ndi_copy_avg, 2) }} <span>ms</span></dd></div>
-            <div><dt>原始帧队列等待</dt><dd>{{ format(inference?.raw_wait_avg, 2) }} <span>ms</span></dd></div>
-            <div><dt>预处理</dt><dd>{{ format(inference?.preprocess_avg, 2) }} <span>ms</span></dd></div>
-            <div><dt>推理队列等待</dt><dd>{{ format(inference?.prepared_wait_avg, 2) }} <span>ms</span></dd></div>
-            <div><dt>目标选择与位移计算</dt><dd>{{ format(candidate?.decision_ms, 3) }} <span>ms</span></dd></div>
-            <div><dt>整卡显存</dt><dd>{{ gpu?.used_mib ?? '—' }} <span>MiB</span></dd></div>
-          </dl>
+        <div class="page-head-meta">
+          <span class="pill" :class="ready ? 'ok' : workerState === 'starting' ? 'warn' : 'bad'">
+            {{ ready ? (workReady ? '设备 B 就绪' : '推理进程在线') : workerState === 'starting' ? '正在启动进程' : '进程不可用' }}
+          </span>
+          <span v-if="page === '方案配置'" class="pill ok">编辑中 · {{ profile.name }}</span>
+          <span v-if="page === '准星与校准'" class="pill" :class="crosshair.enabled ? 'ok' : 'idle'">
+            准星 · {{ crosshairStatus }}
+          </span>
+        </div>
+      </div>
+
+      <div v-if="workerError" class="alert-bar" role="alert">
+        <span>{{ workerError }}</span>
+        <button class="button compact" type="button" @click="launch">重启进程</button>
+      </div>
+
+      <!-- ==================== 总览 ==================== -->
+      <div v-if="page === '总览'" class="overview-stack">
+        <section class="hero-bar" :class="{ 'ready-border': workReady }" aria-label="快捷启动与运行模式">
+          <div class="hero-info">
+            <div class="hero-title-row">
+              <h2>{{ startingWork ? '正在启动设备与模型…' : dryRun.mode === 'real' ? '真实跟随运行中' : dryRun.armed ? '只读测试运行中' : workReady ? '视频、推理与盒子监控已就绪' : '一键启动工作环境' }}</h2>
+              <span class="pill" :class="dryRunTone">{{ stateNames[dryRun.state] }}</span>
+            </div>
+            <p class="status">{{ workReady ? (holdDiagnostics ? '可启用只读测试查看候选位移。' : '可直接开启真实跟随或只读测试。') : '自动连接已保存 NDI 源、加载模型并开启 KMBox 监控。' }}</p>
+            <div v-if="!holdDiagnostics && dryRun.mode !== 'real' && realStartBlocked" class="alert-bar warn" role="status">
+              <span>{{ realStartBlocked }}</span>
+              <div class="button-group">
+                <button v-if="standbyCalibrationSource" type="button" class="button compact" @click="reuseStandbyCalibration">一键沿用校准</button>
+                <button type="button" class="button compact" @click="page = uncalibratedStandbyProfiles.length ? '准星与校准' : '方案配置'">前往配置</button>
+              </div>
+            </div>
+            <p v-if="!holdDiagnostics && enabledToggleProfiles.length" class="hint">注：已启用的「按键切换」方案仅用于只读测试，不参与真实跟随待命。</p>
+            <div v-if="startupIssues.length" aria-live="polite">
+              <p v-for="issue in startupIssues" :key="issue" class="status fault">{{ issue }}</p>
+            </div>
+            <label v-if="!startingWork && streamState !== 'live' && sourceOptions.length && startupIssues.length" class="field-narrow">
+              手动指定设备 A 视频源
+              <select v-model="startupSource">
+                <option value="">使用已保存的视频源</option>
+                <option v-for="source in sourceOptions" :key="source.key" :value="source.name">{{ source.name }}</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="hero-actions">
+            <div class="hero-buttons">
+              <button v-if="!holdDiagnostics && !realArming" class="button primary" type="button"
+                :disabled="!ready || startingWork || configBusy || !!realStartBlocked || dryRun.mode === 'real'"
+                @click="startRealFromOverview">{{ dryRun.mode === 'real' ? '真实跟随已开启' : '开始真实跟随' }}</button>
+              <button v-if="realArming" class="button" type="button" @click="setDryRun(false)">取消启动</button>
+              <button class="button" type="button"
+                :disabled="!workReady || startingWork || dryRun.armed || dryRun.mode === 'real'"
+                @click="setDryRun(true)">只计算位移</button>
+              <button v-if="!workReady" class="button" type="button"
+                :disabled="!ready || startingWork || configBusy" @click="startWork">
+                {{ startingWork ? '正在启动…' : '仅启动设备' }}
+              </button>
+              <button class="button danger" type="button"
+                :disabled="!dryRun.armed && dryRun.mode !== 'real' && !realArming" @click="setDryRun(false)">停止</button>
+            </div>
+            <label class="inline-check"><input v-model="startOnOpen" type="checkbox" />打开软件时自动启动推理和监控</label>
+          </div>
+        </section>
+
+        <div class="cockpit-grid">
+          <div class="cockpit-left">
+            <section class="card">
+              <div class="preview-toolbar">
+                <h2>NDI 实时画面</h2>
+                <button v-if="streamState === 'live' && !crosshairSampling" class="button compact" type="button" @click="page = '准星与校准'">准星取色与校准</button>
+                <button class="button compact" type="button" :disabled="!ready" :aria-pressed="previewRate > 0"
+                  @click="setPreview(previewRate ? 0 : preferredPreview)">{{ previewRate ? '关闭预览' : '开启预览' }}</button>
+                <select id="preview-rate" v-model.number="preferredPreview" aria-label="预览帧率上限">
+                  <option v-for="rate in previewRates" :key="rate" :value="rate">{{ rate }} FPS</option>
+                </select>
+              </div>
+              <div v-if="crosshairSampling" class="sampling-banner" role="status">
+                <span>{{ crosshairSampleMessage || '请在下方 NDI 画面中直接点击准星像素（无框无叠加原始帧）。' }}</span>
+                <button type="button" class="button compact" @click="finishCrosshairSample('')">取消取色</button>
+              </div>
+              <div class="video-surface">
+                <button v-if="previewImage && crosshairSampling" class="color-sample-surface" type="button"
+                  :disabled="crosshairSampling.request !== null" aria-label="从 NDI 画面取色，键盘激活时取画面中心"
+                  @click="sampleFromPreview">
+                  <img :src="previewImage" alt="原始 NDI 画面预览" />
+                </button>
+                <img v-else-if="previewImage" :src="previewImage" alt="当前 NDI 推理预览" />
+                <p v-else>{{ previewRate ? '等待预览画面…' : '预览已关闭（右上角可开启实时监控，不开启也不影响后台推理）' }}</p>
+              </div>
+              <dl class="metrics-grid">
+                <div><dt>裁剪分辨率</dt><dd>{{ resolution }}</dd></div>
+                <div><dt>NDI 输入帧率</dt><dd>{{ format(stream?.fps) }} <span>FPS</span></dd></div>
+                <div><dt>SDK 丢帧</dt><dd>{{ stream?.dropped ?? '—' }}</dd></div>
+                <div><dt>预览输出</dt><dd>{{ previewFrames }} <span>帧</span></dd></div>
+              </dl>
+            </section>
+          </div>
+
+          <div class="cockpit-right">
+            <section class="card">
+              <div class="card-head">
+                <h2>{{ holdDiagnostics ? '只读测试遥测' : dryRun.mode === 'real' ? '真实跟随驾驶舱' : '实时跟随驾驶舱' }}</h2>
+                <span class="pill" :class="dryRun.mode === 'real' ? 'ok' : 'idle'">{{ dryRun.mode === 'real' ? '真实输出' : '只读测试' }}</span>
+              </div>
+
+              <div class="telemetry-hero">
+                <div class="telemetry-hero-top">
+                  <span class="status" :class="{ fault: dryRun.state === 'Fault' }">{{ waitingForRelease ? '请松开全部待命热键，必要时轻动设备 A 鼠标…' : dryRun.reason }}</span>
+                  <span v-if="candidate?.control_phase" class="pill ok">
+                    {{ candidate.control_phase === 'acquisition' ? '快速吸附' : '平滑跟随' }}
+                  </span>
+                </div>
+                <div class="readout">{{ candidate ? candidate.relative.join(' , ') : '—' }} <small>dx / dy</small></div>
+                <div class="status">
+                  {{ dryRun.profile_name || '等待按下启用热键' }}
+                  <template v-if="candidate"> · 类别 {{ candidate.class }} · {{ format(candidate.score * 100) }}% · Track #{{ candidate.track_id }}</template>
+                </div>
+                <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
+                <p class="status">准星门控 · {{ crosshairStatus }}</p>
+                <p v-if="dryRun.hold_confirmed" class="status">设备 A 持键确认有效</p>
+                <p v-if="dryRun.event_hold_age_ms != null" class="status">按上次事件保持 · 距按键报文 {{ (dryRun.event_hold_age_ms / 1000).toFixed(1) }} 秒</p>
+              </div>
+
+              <div v-if="realStandbyProfiles.length" class="subpanel">
+                <div class="subpanel-head">
+                  <p class="subpanel-title">{{ dryRun.mode === 'real' ? '真实待命热键（按哪个激活哪个）' : '已启用的按住式方案预览' }}</p>
+                  <button type="button" class="button compact" @click="page = '方案配置'">配置方案</button>
+                </div>
+                <ul class="standby-list" aria-label="真实跟随待命方案">
+                  <li v-for="entry in dryRun.mode === 'real' ? armedProfiles : realStandbyProfiles" :key="entry.id"
+                    class="standby-row" :class="{ down: dryRun.profile_id === entry.id }"
+                    :aria-current="dryRun.profile_id === entry.id ? 'true' : undefined">
+                    <span class="standby-name">{{ entry.name }}</span>
+                    <div class="standby-tags">
+                      <span>{{ profileKeys(entry.mask) || '未设键' }}</span>
+                      <span>{{ entry.maskAxes ? '屏蔽X/Y' : '保留X/Y' }}</span>
+                      <span>{{ crosshair.enabled && entry.useCrosshairCheck ? '准星开' : '准星关' }}</span>
+                    </div>
+                  </li>
+                </ul>
+              </div>
+
+              <p v-if="dryError || profileError" class="status fault" role="alert">{{ dryError || profileError }}</p>
+              <p v-if="dryRun.last_stop" class="hint">上次停止 · {{ new Date(dryRun.last_stop.at_ms).toLocaleTimeString('zh-CN', { hour12: false }) }} · {{ dryRun.last_stop.reason }}</p>
+
+              <details class="inspector">
+                <summary>展开目标锁定坐标与调度明细</summary>
+                <div class="stack">
+                  <div v-if="rangeDiagram" class="range-diagram" role="img" aria-label="NDI 有效范围示意"
+                    :style="{ aspectRatio: rangeDiagram.aspectRatio }">
+                    <span class="range-circle" :style="rangeDiagram.ring"></span>
+                    <span v-if="rangeDiagram.anchor" class="range-anchor" :style="rangeDiagram.anchor"></span>
+                  </div>
+                  <dl class="state-list">
+                    <div><dt>选择原因</dt><dd>{{ candidate?.selection_reason ?? '—' }}</dd></div>
+                    <div><dt>锁定 / Track 编号</dt><dd>{{ candidate ? `${candidate.lock_id} / ${candidate.track_id}` : '—' }}</dd></div>
+                    <div><dt>目标速度 X / Y</dt><dd>{{ candidate ? candidate.target_velocity_px_s.map(v => format(v)).join(' / ') + ' px/s' : '—' }}</dd></div>
+                    <div><dt>当前有效半径</dt><dd>{{ candidate ? format(candidate.range_px) + ' px' : '—' }}</dd></div>
+                    <div><dt>已调度 / 已过期</dt><dd>{{ dryRun.scheduled ?? 0 }} / {{ dryRun.expired ?? 0 }}</dd></div>
+                    <div><dt>最近队列等待</dt><dd>{{ format(dryRun.queue_ms, 2) }} ms</dd></div>
+                    <div><dt>检测框中心</dt><dd>{{ candidate?.center.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
+                    <div><dt>锁定瞄点</dt><dd>{{ candidate?.anchor.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
+                    <div><dt>准星参考点</dt><dd>{{ candidate?.reference.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
+                    <div><dt>归一化坐标</dt><dd>{{ candidate?.normalized.map(v => format(v, 3)).join(', ') ?? '—' }}</dd></div>
+                    <div><dt>参考偏移</dt><dd>{{ candidate?.offset.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
+                    <div><dt>换算比例 X / Y</dt><dd>{{ candidate?.signed_scale.map(v => format(v, 6)).join(' / ') ?? '—' }}</dd></div>
+                    <div><dt>选择 / 收帧延迟</dt><dd>{{ candidate ? `${format(candidate.decision_ms, 3)} / ${candidate.latency_ms} ms` : '—' }}</dd></div>
+                  </dl>
+                </div>
+              </details>
+            </section>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>推理与系统性能</h2>
+            <span class="hint">推理延迟与显存摘要</span>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-box">
+              <span class="kpi-label">推理吞吐</span>
+              <div class="kpi-value">{{ format(inference?.inference_fps ?? inference?.fps) }} <span>FPS</span></div>
+            </div>
+            <div class="kpi-box">
+              <span class="kpi-label">收帧至坐标均值</span>
+              <div class="kpi-value">{{ format(inference?.receiver_avg, 2) }} <span>ms</span></div>
+            </div>
+            <div class="kpi-box">
+              <span class="kpi-label">收帧至坐标 P95</span>
+              <div class="kpi-value">{{ format(inference?.receiver_p95, 2) }} <span>ms</span></div>
+            </div>
+            <div class="kpi-box">
+              <span class="kpi-label">整卡显存占用</span>
+              <div class="kpi-value">{{ gpu?.used_mib ?? '—' }} <span>MiB</span></div>
+            </div>
+          </div>
+          <details class="inspector">
+            <summary>展开全链路队列与模型耗时明细</summary>
+            <dl class="metrics-grid">
+              <div><dt>模型平均延迟</dt><dd>{{ format(modelAverage, 2) }} <span>ms</span></dd></div>
+              <div><dt>收帧至坐标 P99</dt><dd>{{ format(inference?.receiver_p99, 2) }} <span>ms</span></dd></div>
+              <div><dt>目标选择计算</dt><dd>{{ format(candidate?.decision_ms, 3) }} <span>ms</span></dd></div>
+              <div><dt>NDI 等帧均值</dt><dd>{{ format(stream?.ndi_capture_wait_avg, 2) }} <span>ms</span></dd></div>
+              <div><dt>NDI 帧复制均值</dt><dd>{{ format(stream?.ndi_copy_avg, 2) }} <span>ms</span></dd></div>
+              <div><dt>原帧队列等待</dt><dd>{{ format(inference?.raw_wait_avg, 2) }} <span>ms</span></dd></div>
+              <div><dt>预处理耗时</dt><dd>{{ format(inference?.preprocess_avg, 2) }} <span>ms</span></dd></div>
+              <div><dt>推理队列等待</dt><dd>{{ format(inference?.prepared_wait_avg, 2) }} <span>ms</span></dd></div>
+            </dl>
+          </details>
         </section>
       </div>
 
-      <div v-else-if="page === '设备连接'" class="settings-grid">
+      <!-- ==================== 设备与推理 ==================== -->
+      <div v-else-if="page === '设备与推理'" class="two-col-stretch">
         <section class="card">
-          <h2>NDI 连接</h2>
-          <label for="source">视频源</label>
+          <div class="card-head">
+            <h2>NDI 视频输入</h2>
+            <span class="pill" :class="ndiHealth.tone">{{ ndiHealth.text }}</span>
+          </div>
+          <label for="source">设备 A 视频源</label>
           <div class="input-group">
             <select id="source" v-model="sourceSelection" :disabled="!sourceOptions.length">
               <option v-if="!sourceOptions.length" value="">无可用视频源</option>
-              <option v-for="source in sourceOptions" :key="source.key" :value="source.key">
-                {{ source.name }}
-              </option>
+              <option v-for="source in sourceOptions" :key="source.key" :value="source.key">{{ source.name }}</option>
             </select>
             <button class="button" type="button" :disabled="!ready || discovering || startingWork" @click="discover">
-              {{ discovering ? '发现中' : '发现' }}
+              {{ discovering ? '发现中…' : '发现' }}
             </button>
           </div>
           <div class="button-group">
@@ -1239,9 +1395,42 @@ onUnmounted(() => { pendingRealStart?.abort() })
           </div>
           <p class="status" :class="{ fault: streamState === 'error' || streamState === 'lost' }" aria-live="polite">{{ streamLabel }}</p>
         </section>
+
         <section class="card">
-          <h2>KMBox NET 只读监控</h2>
-          <div class="form-fields">
+          <div class="card-head">
+            <h2>推理引擎与 ONNX 模型</h2>
+            <span class="pill" :class="engineHealth.tone">{{ engineHealth.text }}</span>
+          </div>
+          <label for="model-engine">推理后端引擎</label>
+          <select id="model-engine" v-model="requestedEngine" :disabled="!ready || loadingModel || startingWork" @change="loadModel">
+            <option v-for="engine in engineOptions" :key="engine" :disabled="!providers.includes(engine)" :value="engine">
+              {{ engine }}
+            </option>
+          </select>
+          <label for="model-file">ONNX 模型文件</label>
+          <div class="input-group">
+            <select id="model-file" v-model="selectedModel" :disabled="!ready || loadingModel || startingWork || !modelFiles.length" @change="loadModel">
+              <option v-if="!modelFiles.length" :value="selectedModel">{{ selectedModel }}</option>
+              <option v-for="file in modelFiles" :key="file" :value="file">{{ file }}</option>
+            </select>
+            <button class="button" type="button" :disabled="!ready || loadingModel" @click="refreshModels">刷新</button>
+          </div>
+          <div class="button-group">
+            <button class="button primary" type="button" :disabled="!ready || loadingModel || startingWork || !providers.includes(requestedEngine)" @click="loadModel">
+              {{ loadingModel ? '加载中…' : '加载模型' }}
+            </button>
+            <button class="button" type="button" :disabled="!ready || cudaChecking" @click="checkCuda">CUDA 自检</button>
+          </div>
+          <p class="status" :class="{ fault: !loadingModel && !activeEngine && modelStatus !== '模型未加载' }" aria-live="polite">{{ modelStatus }}</p>
+          <p v-if="cudaStatus" class="status" aria-live="polite">{{ cudaStatus }}</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>KMBox NET 连接与物理监控</h2>
+            <span class="pill" :class="kmboxHealth.tone">{{ kmboxHealth.text }}</span>
+          </div>
+          <div class="form-grid">
             <label>盒子 IPv4<input v-model.trim="boxAddress" placeholder="192.168.x.x" /></label>
             <label>命令端口<input v-model.number="boxPort" type="number" min="1" max="65535" /></label>
             <label>UUID<input v-model.trim="boxUuid" maxlength="11" autocomplete="off" /></label>
@@ -1255,384 +1444,470 @@ onUnmounted(() => { pendingRealStart?.abort() })
             <button class="button" type="button" :disabled="startingWork || !kmBox?.monitoring" @click="monitor({ cmd: 'stop_monitor' })">关闭监控</button>
             <button class="button" type="button" :disabled="startingWork || !kmBox?.connected" @click="monitor({ cmd: 'disconnect' })">断开</button>
             <button class="button" type="button" :disabled="!kmBox?.monitoring || kmBox.halted || kmBox.wire_trace_active"
-              @click="monitor({ cmd: 'trace_wire' })">{{ kmBox?.wire_trace_active ? '正在记录 UDP 报文' : '记录 30 秒 UDP 报文' }}</button>
+              @click="monitor({ cmd: 'trace_wire' })">{{ kmBox?.wire_trace_active ? '记录 UDP 中…' : '记录 30s UDP' }}</button>
           </div>
           <p class="status">{{ kmBox?.connection ?? '未连接' }} · {{ kmBox?.monitor ?? '监控已关闭' }} · 有效报文 {{ kmBox?.reports ?? 0 }}</p>
           <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
-          <dl class="state-list">
-            <div><dt>最近物理报文</dt><dd>{{ kmBox && kmBox.age_ms >= 0 ? `${kmBox.age_ms} ms 前` : '—' }}</dd></div>
-            <div><dt>本次监控心跳应答</dt><dd>{{ kmBox?.heartbeat_acks ?? 0 }}</dd></div>
-            <div><dt>报文间隔 / 忽略</dt><dd>{{ kmBox?.longest_gap_ms ?? '—' }} ms / {{ kmBox?.ignored_reports ?? '—' }} 包</dd></div>
-            <div><dt>最近静止持键段</dt><dd>{{ kmBox?.stationary_reports ?? '—' }} 包 · {{ kmBox?.stationary_ms ?? '—' }} ms</dd></div>
-            <div><dt>静止持键最大间隔</dt><dd>{{ kmBox?.stationary_max_gap_ms ?? '—' }} ms</dd></div>
-          </dl>
-          <div class="key-list" aria-label="物理按键状态">
-            <div v-for="(key, index) in pointerKeys" :key="key" class="key-chip"
-              :class="{ down: kmBox && kmBox.buttons >= 0 && (kmBox.buttons & (1 << index)) }">
-              {{ key }} · {{ !kmBox || kmBox.buttons < 0 ? '未知' : (kmBox.buttons & (1 << index)) ? '按下' : '松开' }}
-            </div>
-          </div>
           <p v-if="boxError" class="status fault" role="alert">{{ boxError }}</p>
-          <template v-if="!holdDiagnostics">
-            <h2>设备 A 按键确认</h2>
-            <label>配对信息<input v-model.trim="inputPairing" type="password" autocomplete="off" /></label>
-            <div class="button-group">
-              <button class="button" type="button" :disabled="!kmBox?.monitoring || !inputPairing"
-                @click="monitor({ cmd: 'confirm_input', pairing: inputPairing })">开始确认</button>
-              <button class="button" type="button" :disabled="!kmBox?.connected"
-                @click="monitor({ cmd: 'stop_confirmation' })">停止确认</button>
-            </div>
-            <p class="status">在设备 A 运行同包 VisionButtonStatus.exe。确认链路仅延续已触发的按住式 Dry Run。</p>
-          </template>
-          <p v-else class="status">五键以有效物理报文为准。超过 1200 ms 后状态未知，Dry Run 锁止。</p>
-        </section>
-      </div>
 
-      <div v-else-if="page === '推理设置'" class="settings-grid">
-        <section class="card">
-          <h2>推理设置</h2>
-          <label for="model-engine">推理引擎</label>
-          <select id="model-engine" v-model="requestedEngine" :disabled="!ready || loadingModel || startingWork" @change="loadModel">
-            <option v-for="engine in engineOptions" :key="engine" :disabled="!providers.includes(engine)" :value="engine">
-              {{ engine }}
-            </option>
-          </select>
-          <label for="model-file">模型文件</label>
-          <div class="input-group">
-            <select id="model-file" v-model="selectedModel" :disabled="!ready || loadingModel || startingWork || !modelFiles.length" @change="loadModel">
-              <option v-if="!modelFiles.length" :value="selectedModel">{{ selectedModel }}</option>
-              <option v-for="file in modelFiles" :key="file" :value="file">{{ file }}</option>
-            </select>
-            <button class="button" type="button" :disabled="!ready || loadingModel" @click="refreshModels">刷新</button>
+          <div class="subpanel">
+            <div class="subpanel-head"><p class="subpanel-title">物理五键实时状态</p></div>
+            <div class="keys-row-5" aria-label="物理按键状态">
+              <div v-for="(key, index) in pointerKeys" :key="key" class="key-chip"
+                :class="{ down: kmBox && kmBox.buttons >= 0 && (kmBox.buttons & (1 << index)) }">
+                {{ key }} · {{ !kmBox || kmBox.buttons < 0 ? '未知' : (kmBox.buttons & (1 << index)) ? '按下' : '松开' }}
+              </div>
+            </div>
           </div>
-          <div class="button-group">
-            <button class="button primary" type="button" :disabled="!ready || loadingModel || startingWork || !providers.includes(requestedEngine)" @click="loadModel">
-              {{ loadingModel ? '加载中' : '加载模型' }}
-            </button>
-            <button class="button" type="button" :disabled="!ready || cudaChecking" @click="checkCuda">CUDA 自检</button>
-          </div>
-          <p class="status" :class="{ fault: !loadingModel && !activeEngine && modelStatus !== '模型未加载' }" aria-live="polite">{{ modelStatus }}</p>
-          <p v-if="cudaStatus" class="status" aria-live="polite">{{ cudaStatus }}</p>
+
+          <details class="inspector">
+            <summary>展开报文心跳与静止持键统计</summary>
+            <dl class="state-list">
+              <div><dt>最近物理报文</dt><dd>{{ kmBox && kmBox.age_ms >= 0 ? `${kmBox.age_ms} ms 前` : '—' }}</dd></div>
+              <div><dt>心跳应答数</dt><dd>{{ kmBox?.heartbeat_acks ?? 0 }}</dd></div>
+              <div><dt>最大间隔 / 忽略包</dt><dd>{{ kmBox?.longest_gap_ms ?? '—' }} ms / {{ kmBox?.ignored_reports ?? '—' }} 包</dd></div>
+              <div><dt>静止持键段</dt><dd>{{ kmBox?.stationary_reports ?? '—' }} 包 · {{ kmBox?.stationary_ms ?? '—' }} ms</dd></div>
+              <div><dt>静止持键最大间隔</dt><dd>{{ kmBox?.stationary_max_gap_ms ?? '—' }} ms</dd></div>
+            </dl>
+          </details>
+
+          <details v-if="!holdDiagnostics" class="inspector">
+            <summary>设备 A 按键确认链路（可选）</summary>
+            <div class="stack">
+              <label>配对信息<input v-model.trim="inputPairing" type="password" autocomplete="off" /></label>
+              <div class="button-group">
+                <button class="button compact" type="button" :disabled="!kmBox?.monitoring || !inputPairing"
+                  @click="monitor({ cmd: 'confirm_input', pairing: inputPairing })">开始确认</button>
+                <button class="button compact" type="button" :disabled="!kmBox?.connected"
+                  @click="monitor({ cmd: 'stop_confirmation' })">停止确认</button>
+              </div>
+              <p class="hint">在设备 A 运行同包 VisionButtonStatus.exe。确认链路仅延续已触发的按住式 Dry Run。</p>
+            </div>
+          </details>
+          <p v-else class="hint">五键以有效物理报文为准。超过 1200 ms 后状态未知，Dry Run 锁止。</p>
         </section>
+
         <section class="card">
-          <h2>实际后端与缓存</h2>
+          <div class="card-head"><h2>实际后端与缓存状态</h2></div>
           <dl class="state-list">
-            <div><dt>后端</dt><dd>{{ activeEngine || '—' }} {{ backend?.version }}</dd></div>
-            <div><dt>精度</dt><dd>{{ backend?.precision ?? '—' }}</dd></div>
+            <div><dt>当前执行后端</dt><dd>{{ activeEngine || '—' }} {{ backend?.version }}</dd></div>
+            <div><dt>推理精度</dt><dd>{{ backend?.precision ?? '—' }}</dd></div>
             <div><dt>引擎缓存</dt><dd>{{ backend?.cache === 'hit' ? '已命中' : backend?.cache === 'built' ? '已构建' : backend?.cache ?? '—' }}</dd></div>
             <div><dt>RTX 运行时缓存</dt><dd>{{ backend?.jit_cache ?? '—' }}</dd></div>
             <div><dt>模型 P95 / P99</dt><dd>{{ format(inference?.model_p95, 2) }} / {{ format(inference?.model_p99, 2) }} ms</dd></div>
             <div><dt>预处理前等待</dt><dd>{{ format(inference?.before_preprocess_avg, 2) }} ms</dd></div>
-            <div><dt>预处理</dt><dd>{{ format(inference?.preprocess_avg, 2) }} ms</dd></div>
-            <div><dt>等待推理</dt><dd>{{ format(inference?.prepared_wait_avg, 2) }} ms</dd></div>
+            <div><dt>图像预处理耗时</dt><dd>{{ format(inference?.preprocess_avg, 2) }} ms</dd></div>
+            <div><dt>模型推理队列等待</dt><dd>{{ format(inference?.prepared_wait_avg, 2) }} ms</dd></div>
           </dl>
         </section>
       </div>
 
-      <div v-else-if="page === '热键管理'" class="settings-grid">
-        <section class="card">
-          <div class="section-toolbar"><h2>热键方案</h2><button class="button" @click="addProfile">新建方案</button></div>
-          <label>编辑方案
-            <select v-model="selection"><option v-for="entry in profiles" :key="entry.id" :value="entry.id">
-              {{ entry.name }} · {{ entry.enabled ? '启用' : '停用' }}
-            </option></select>
-          </label>
-          <label>名称<input v-model.trim="profile.name" maxlength="36" /></label>
-          <label class="key-chip"><input v-model="profile.enabled" type="checkbox" />启用此方案</label>
-          <button class="button" :disabled="profiles.length < 2" @click="deleteProfile">删除当前方案</button>
-          <p class="status">同时匹配多个方案时，优先触发按键更多的组合。同等键数按列表顺序。配置自动保存。</p>
+      <!-- ==================== 方案配置 ==================== -->
+      <div v-else-if="page === '方案配置'" class="overview-stack">
+        <section class="card profile-strip">
+          <div class="card-head">
+            <h2>选择或管理热键方案</h2>
+            <div class="button-group">
+              <button class="button compact primary" type="button" @click="addProfile">+ 新建方案</button>
+              <button class="button compact" type="button" :disabled="configBusy" @click="exportConfiguration">导出</button>
+              <button class="button compact" type="button" :disabled="configBusy || realArming" @click="backupInput?.click()">导入</button>
+              <button class="button compact" type="button" :disabled="configBusy || realArming || !previousBackup"
+                @click="changeConfiguration(async () => JSON.stringify(previousBackup), '已恢复上次导入前的配置')">恢复上次</button>
+              <input ref="backupInput" type="file" accept=".json,application/json" hidden @change="importConfiguration" />
+            </div>
+          </div>
+
+          <div class="profile-tabs" role="tablist" aria-label="热键方案列表">
+            <button v-for="entry in profiles" :key="entry.id" type="button" role="tab"
+              :aria-selected="selection === entry.id"
+              class="profile-tab"
+              :class="{ selected: selection === entry.id, conflict: conflicts.some(item => item.id === entry.id) }"
+              @click="selection = entry.id">
+              <span class="dot" :class="entry.enabled ? 'ok' : 'idle'"></span>
+              <span class="profile-tab-name">{{ entry.name }}</span>
+              <span class="profile-tab-keys">{{ profileKeys(entry.mask) || '无热键' }}</span>
+              <span class="profile-tab-tag">{{ entry.mode === 'hold' ? '按住' : '切换' }}</span>
+            </button>
+          </div>
+
           <p v-if="conflicts.length" class="status fault" role="alert">按键重复：{{ conflicts.map(entry => entry.name).join('、') }}</p>
           <p v-else-if="profileError" class="status fault" role="alert">{{ profileError }}</p>
-          <div class="button-group">
-            <button class="button" type="button" :disabled="configBusy" @click="exportConfiguration">导出配置</button>
-            <button class="button" type="button" :disabled="configBusy || realArming" @click="backupInput?.click()">导入配置</button>
-            <button class="button" type="button" :disabled="configBusy || realArming || !previousBackup"
-              @click="changeConfiguration(async () => JSON.stringify(previousBackup), '已恢复上次导入前的配置')">恢复上次配置</button>
-            <input ref="backupInput" type="file" accept=".json,application/json" hidden @change="importConfiguration" />
-          </div>
           <p v-if="configStatus" class="status" :class="{ fault: configFailed }" aria-live="polite">{{ configStatus }}</p>
-        </section>
-        <section class="card">
-          <h2>物理按键与触发方式</h2>
-          <div class="key-list">
-            <label v-for="(key, index) in pointerKeys" :key="key" class="key-chip">
-              <input type="checkbox" :checked="!!(profile.mask & (1 << index))"
-                @change="pressKey(index, ($event.target as HTMLInputElement).checked)" />{{ key }}
-            </label>
+
+          <div class="subpanel">
+            <div class="subpanel-head">
+              <p class="subpanel-title">全局启用的 YOLO 检测类别（对所有方案生效）</p>
+              <span class="hint">当前帧检测框：{{ inference?.count ?? '—' }}</span>
+            </div>
+            <div class="key-list">
+              <label v-for="id in classIds" :key="id" class="key-chip" :class="{ down: enabledClasses.includes(id) }">
+                <input v-model="enabledClasses" type="checkbox" :value="id" />类别 {{ id }}
+              </label>
+            </div>
           </div>
-          <label>触发方式
-            <select v-model="profile.mode"><option value="hold">按住执行</option>
-              <option value="toggle" :disabled="(profile.mask & 3) === 3">按键切换</option>
-            </select>
-          </label>
-          <p v-if="(profile.mask & 3) === 3" class="status">左键和右键须同时按住，松开任一键即结束触发。</p>
-          <p v-else-if="profile.mode === 'hold'" class="status">按住已选物理按键触发跟随，松开即停止。</p>
-          <label v-if="!holdDiagnostics && profile.mode === 'hold'" class="key-chip"><input v-model="profile.maskAxes" type="checkbox" />真实跟随时屏蔽物理 X/Y 移动</label>
-          <p v-if="!holdDiagnostics && profile.mode === 'hold'" class="status">{{ profile.maskAxes ? '已开启物理 X/Y 屏蔽：按住热键期间设备 A 只响应 AI 位移，松手自动恢复。' : '未屏蔽物理 X/Y：按住热键期间手移鼠标与 AI 位移将叠加生效。' }}</p>
-          <label class="key-chip"><input v-model="profile.useCrosshairCheck" type="checkbox" />启用准星检测（画面无准星时暂停跟随）</label>
-          <label v-if="!holdDiagnostics && profile.mode === 'hold'" class="key-chip"><input v-model="profile.eventPreview" type="checkbox" />Dry Run 按事件保持候选</label>
-          <p v-if="!holdDiagnostics && profile.mode === 'hold' && profile.eventPreview" class="status">启动后条件就绪即等待热键，松键后继续等待下一次按下。若松键报文丢失，点击「停止跟随」。</p>
         </section>
+
+        <div class="two-col">
+          <div class="column-stack">
+            <section class="card">
+              <div class="card-head">
+                <h2>1. 按键触发与安全策略 · {{ profile.name }}</h2>
+                <button class="button compact danger" type="button" :disabled="profiles.length < 2" @click="deleteProfile">删除方案</button>
+              </div>
+              <div class="form-grid">
+                <label>方案名称<input v-model.trim="profile.name" maxlength="36" /></label>
+                <label>触发方式
+                  <select v-model="profile.mode">
+                    <option value="hold">按住执行</option>
+                    <option value="toggle" :disabled="(profile.mask & 3) === 3">按键切换</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="subpanel">
+                <div class="subpanel-head">
+                  <p class="subpanel-title">物理触发按键（可组合多键）</p>
+                  <label class="inline-check"><input v-model="profile.enabled" type="checkbox" />启用此方案</label>
+                </div>
+                <div class="key-list">
+                  <label v-for="(key, index) in pointerKeys" :key="key" class="key-chip" :class="{ down: !!(profile.mask & (1 << index)) }">
+                    <input type="checkbox" :checked="!!(profile.mask & (1 << index))"
+                      @change="pressKey(index, ($event.target as HTMLInputElement).checked)" />{{ key }}
+                  </label>
+                </div>
+                <p class="hint">{{ (profile.mask & 3) === 3 ? '左键和右键须同时按住，松开任一键即结束触发。' : '多套按住式方案可同时待命；同时满足时按键更多者优先，同键数按列表顺序。' }}</p>
+              </div>
+
+              <div class="check-stack">
+                <label v-if="!holdDiagnostics && profile.mode === 'hold'" class="check-card">
+                  <input v-model="profile.maskAxes" type="checkbox" />
+                  <span class="check-card-body">
+                    <span class="check-card-title">真实跟随时屏蔽物理 X/Y 移动</span>
+                    <span class="check-card-hint">{{ profile.maskAxes ? '按住期间设备 A 只响应 AI 位移，松手自动恢复手移。' : '不屏蔽：按住期间手移鼠标与 AI 位移将叠加生效。' }}</span>
+                  </span>
+                </label>
+                <label class="check-card">
+                  <input v-model="profile.useCrosshairCheck" type="checkbox" />
+                  <span class="check-card-body">
+                    <span class="check-card-title">启用准星颜色门控（无准星时暂停跟随）</span>
+                    <span class="check-card-hint">切枪或打开背包导致准星消失时安全停发位移，需配合「准星与校准」总开关。</span>
+                  </span>
+                </label>
+                <label v-if="!holdDiagnostics && profile.mode === 'hold'" class="check-card">
+                  <input v-model="profile.eventPreview" type="checkbox" />
+                  <span class="check-card-body">
+                    <span class="check-card-title">Dry Run 按事件保持候选</span>
+                    <span class="check-card-hint">只读测试时条件就绪即等待热键，松键后继续待命下一次按下。</span>
+                  </span>
+                </label>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-head">
+                <h2>2. 目标筛选与准星参考点</h2>
+              </div>
+              <div class="form-grid">
+                <label>类别范围
+                  <select v-model="profile.scope">
+                    <option value="all">全部已启用类别</option>
+                    <option value="single">单类别</option>
+                    <option value="custom">自定义多类别</option>
+                  </select>
+                </label>
+                <label>目标优先级
+                  <select v-model="profile.priority">
+                    <option value="closest">距画面中心最近</option>
+                    <option value="confidence">置信度最高</option>
+                    <option value="largest">目标框最大</option>
+                  </select>
+                </label>
+              </div>
+
+              <label v-if="profile.scope === 'single'">指定目标类别
+                <select v-model="profile.single"><option v-for="id in classIds" :key="id" :value="id">类别 {{ id }}</option></select>
+              </label>
+              <div v-if="profile.scope === 'custom'" class="key-list">
+                <label v-for="id in classIds" :key="id" class="key-chip" :class="{ down: profile.classes.includes(id) }">
+                  <input v-model="profile.classes" type="checkbox" :value="id" />类别 {{ id }}
+                </label>
+              </div>
+
+              <div class="subpanel">
+                <div class="subpanel-head"><p class="subpanel-title">检测阈值与跟踪窗口</p></div>
+                <div class="form-grid-3">
+                  <label>最低置信度 (%)<input v-model.number="profile.confidence" type="number" min="55" max="100" /></label>
+                  <label>最大有效半径 (%)<input v-model.number="profile.rangePercent" type="number" min="1" max="100"
+                    @change="profile.dynamicRange !== undefined && (profile.dynamicRange = Math.min(profile.dynamicRange, profile.rangePercent))" /></label>
+                  <label>换目标确认帧<input v-model.number="profile.switchConfirmFrames" type="number" min="1" max="8" /></label>
+                  <label>目标遮挡等待 (ms)<input v-model.number="profile.lostWaitMs" type="number" min="0" max="500" /></label>
+                  <label>锁定水平偏移 (%)<input v-model.number="profile.anchorX" type="number" min="-50" max="50" /></label>
+                  <label>锁定垂直偏移 (%)<input v-model.number="profile.anchorY" type="number" min="-50" max="50" /></label>
+                  <label>原始准星 X (%)<input v-model.number="profile.referenceX" type="number" min="0" max="100" /></label>
+                  <label>原始准星 Y (%)<input v-model.number="profile.referenceY" type="number" min="0" max="100" /></label>
+                  <label v-if="profile.dynamicRange !== undefined">动态起始半径 (%)
+                    <input v-model.number="profile.dynamicRange" type="number" min="1" :max="profile.rangePercent" />
+                  </label>
+                </div>
+                <label class="inline-check">
+                  <input type="checkbox" :checked="profile.dynamicRange !== undefined"
+                    @change="profile.dynamicRange = ($event.target as HTMLInputElement).checked ? Math.min(50, profile.rangePercent) : undefined" />按目标速度动态扩展有效范围
+                </label>
+                <p class="hint">有效半径 100% 等于画面短边的一半；准星居中时 X、Y 填 50%。</p>
+              </div>
+
+              <details class="inspector">
+                <summary>展开各类别独立置信度、优先级与锁定偏移</summary>
+                <div class="stack">
+                  <p class="hint">阈值留空时继承当前方案阈值；首次选目标时优先级数字越大越优先。</p>
+                  <div v-for="id in classIds" :key="id" class="class-override-row">
+                    <div class="form-grid-3">
+                      <label>类别 {{ id }} 阈值 (%)
+                        <input v-if="profile.classRules[id]" v-model.number="profile.classRules[id].threshold" type="number" min="55" max="100" placeholder="继承" />
+                      </label>
+                      <label>类别 {{ id }} 优先级
+                        <input v-if="profile.classRules[id]" v-model.number="profile.classRules[id].priority" type="number" min="-100" max="100" />
+                      </label>
+                      <label v-if="profile.classRules[id]" class="inline-check align-end-check">
+                        <input type="checkbox" :checked="!!profile.classRules[id].anchor"
+                          @change="profile.classRules[id].anchor = ($event.target as HTMLInputElement).checked ? [profile.anchorX, profile.anchorY] : undefined" />自定义偏移
+                      </label>
+                    </div>
+                    <div v-if="profile.classRules[id]?.anchor" class="form-grid">
+                      <label>X 偏移 (%)<input v-model.number="profile.classRules[id].anchor![0]" type="number" min="-50" max="50" /></label>
+                      <label>Y 偏移 (%)<input v-model.number="profile.classRules[id].anchor![1]" type="number" min="-50" max="50" /></label>
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </section>
+          </div>
+
+          <div class="column-stack">
+            <section class="card">
+              <div class="card-head">
+                <h2>3. 校准比例与基础增益</h2>
+                <div class="page-head-meta">
+                  <span class="pill" :class="hasCurrentCalibration(profile) ? 'ok' : 'warn'">
+                    {{ hasCurrentCalibration(profile) ? '校准已匹配' : '待校准' }}
+                  </span>
+                  <button class="button compact" type="button" @click="page = '准星与校准'">打开单步校准工具</button>
+                  <button v-if="reusableCalibration" class="button compact primary" type="button" @click="reuseCalibration">沿用已有校准</button>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label>水平校准比例<input v-model.number="profile.gainX" type="number" min="0.01" max="10" step="0.01" /></label>
+                <label>垂直校准比例<input v-model.number="profile.gainY" type="number" min="0.01" max="10" step="0.01" /></label>
+                <label>真实跟随 X 增益<input v-model.number="profile.trackingGain[0]" type="number" min="0.01" max="2" step="0.01" /></label>
+                <label>真实跟随 Y 增益<input v-model.number="profile.trackingGain[1]" type="number" min="0.01" max="2" step="0.01" /></label>
+              </div>
+              <div class="key-list">
+                <label class="key-chip" :class="{ down: profile.invertX }"><input v-model="profile.invertX" type="checkbox" />反转水平轴</label>
+                <label class="key-chip" :class="{ down: profile.invertY }"><input v-model="profile.invertY" type="checkbox" />反转垂直轴</label>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-head"><h2>4. 双阶段吸附、平滑与速度限制</h2></div>
+
+              <div class="subpanel">
+                <div class="subpanel-head"><p class="subpanel-title">快速吸附与阶段切换</p></div>
+                <div class="form-grid">
+                  <label>快速吸附增益<input v-model.number="profile.motion.acquisitionGain" type="number" min="1" max="8" step="0.1" /></label>
+                  <label>吸附转跟随距离 (px)<input v-model.number="profile.motion.transitionPx" type="number" min="1" max="160" step="0.1" /></label>
+                </div>
+              </div>
+
+              <div class="subpanel">
+                <div class="subpanel-head">
+                  <p class="subpanel-title">平滑控制算法</p>
+                  <label class="inline-check"><input v-model="profile.motion.adaptive" type="checkbox" />自适应平滑</label>
+                </div>
+                <div class="form-grid">
+                  <label>跟随算法<select v-model="profile.motion.algorithm"><option value="pd">PD</option><option value="p">P</option></select></label>
+                  <label>平滑半衰期 (ms)<input v-model.number="profile.smoothHalfLifeMs" type="number" min="0" max="150" step="0.1" /></label>
+                  <template v-if="profile.motion.algorithm === 'pd'">
+                    <label>X 微分时间 (ms)<input v-model.number="profile.motion.derivativeMs[0]" type="number" min="0" max="120" /></label>
+                    <label>Y 微分时间 (ms)<input v-model.number="profile.motion.derivativeMs[1]" type="number" min="0" max="120" /></label>
+                  </template>
+                  <label>运动预测时长 (ms)<input v-model.number="profile.motion.predictionMs" type="number" min="0" max="80" /></label>
+                  <label>近目标减速半径 (px)<input v-model.number="profile.motion.slowRadiusPx" type="number" min="0" max="160" /></label>
+                </div>
+              </div>
+
+              <div class="subpanel">
+                <div class="subpanel-head">
+                  <p class="subpanel-title">死区与硬件速度包络</p>
+                  <label class="inline-check">
+                    <input type="checkbox" :checked="!!profile.deadZoneAxes"
+                      @change="profile.deadZoneAxes = ($event.target as HTMLInputElement).checked ? [profile.deadZonePx, profile.deadZonePx] : undefined" />分轴死区
+                  </label>
+                </div>
+                <div class="form-grid">
+                  <label v-if="!profile.deadZoneAxes">径向死区 (px)<input v-model.number="profile.deadZonePx" type="number" min="0" max="96" step="0.1" /></label>
+                  <template v-else>
+                    <label>水平死区 (px)<input v-model.number="profile.deadZoneAxes[0]" type="number" min="0" max="96" step="0.1" /></label>
+                    <label>垂直死区 (px)<input v-model.number="profile.deadZoneAxes[1]" type="number" min="0" max="96" step="0.1" /></label>
+                  </template>
+                  <label>单轴单步上限 (1–24)<input v-model.number="profile.maxStep" type="number" min="1" max="24" /></label>
+                  <label>真实速度上限 (单位/s)<input v-model.number="profile.maxSpeed" type="number" min="90" max="1200" /></label>
+                  <label>真实加速度 (单位/s²)<input v-model.number="profile.acceleration" type="number" min="1" max="20000" /></label>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
       </div>
 
-      <div v-else-if="page === '目标识别'" class="settings-grid">
-        <section class="card crosshair-settings">
-          <h2>准星颜色检测</h2>
-          <label class="key-chip"><input v-model="crosshair.enabled" type="checkbox" />全局开启准星检测</label>
-          <p class="status">检测 {{ crosshairProfile.name }} 的预设准星位置。暂停跟随需在该热键方案中启用准星检测。</p>
-          <label>检测模式
-            <select v-model="crosshair.mode">
-              <option value="gate">仅门控</option>
-              <option value="dynamic">门控 + 动态中心</option>
-            </select>
-          </label>
-          <div class="form-fields">
-            <label>搜索半径（px）<input type="number" min="1" max="120" :value="crosshair.radiusPx"
-              @change="crosshair.radiusPx = crosshairNumber($event, crosshair.radiusPx, 1, 120)" /></label>
-            <label>最小命中像素<input type="number" min="1" max="500" :value="crosshair.minPixels"
-              @change="crosshair.minPixels = crosshairNumber($event, crosshair.minPixels, 1, 500)" /></label>
-            <label v-if="crosshair.mode === 'dynamic'">最大漂移（px）<input type="number" min="1" max="40" :value="crosshair.maxOffsetPx"
-              @change="crosshair.maxOffsetPx = crosshairNumber($event, crosshair.maxOffsetPx, 1, 40)" /></label>
-            <label>抗闪烁容错帧数<input type="number" min="0" max="6" :value="crosshair.graceFrames"
-              @change="crosshair.graceFrames = crosshairNumber($event, crosshair.graceFrames, 0, 6)" /></label>
-          </div>
-          <div class="button-group" aria-label="添加准星颜色预设">
-            <button v-for="preset in crosshairPresets" :key="preset.name" type="button" class="button"
-              :disabled="crosshair.colors.length >= 8" @click="addCrosshairColor(preset)">添加{{ preset.name }}</button>
-          </div>
-          <div v-for="color in crosshair.colors" :key="color.id" class="crosshair-color">
-            <label class="key-chip"><input v-model="color.enabled" type="checkbox" />启用{{ color.name }}</label>
-            <label class="crosshair-swatch">
-              <input type="color" :value="crosshairHex(color.rgb)" :aria-label="'编辑' + color.name + '颜色'"
-                @input="editCrosshairColor(color, $event)" />RGB {{ color.rgb.join(' / ') }}
+      <!-- ==================== 准星与校准 ==================== -->
+      <div v-else-if="page === '准星与校准'" class="two-col-wide-left">
+        <section class="card">
+          <div class="card-head">
+            <h2>准星颜色检测（全局设置）</h2>
+            <label class="key-chip" :class="{ down: crosshair.enabled }">
+              <input v-model="crosshair.enabled" type="checkbox" />全局开启准星检测
             </label>
-            <label>容差<input type="number" min="0" max="150" :value="color.tolerance"
-              @change="color.tolerance = crosshairNumber($event, color.tolerance, 0, 150)" /></label>
-            <button type="button" class="button" @click="startCrosshairSample(color)">从 NDI 预览取色</button>
-            <button type="button" class="button" :aria-label="'删除' + color.name + '颜色'"
-              @click="crosshair.colors = crosshair.colors.filter(item => item.id !== color.id)">删除</button>
           </div>
-          <p v-if="!crosshair.colors.some(color => color.enabled)" class="status">启用至少一种颜色后才能命中。</p>
+          <p class="status">监控 {{ crosshairProfile.name }} 准星区域；是否据此暂停在「方案配置」中单独控制。</p>
+
+          <div class="subpanel">
+            <div class="subpanel-head"><p class="subpanel-title">采样范围与抗闪烁参数</p></div>
+            <div class="form-grid-3">
+              <label>检测模式
+                <select v-model="crosshair.mode">
+                  <option value="gate">仅门控</option>
+                  <option value="dynamic">门控 + 动态中心</option>
+                </select>
+              </label>
+              <label>搜索半径 (px)<input type="number" min="1" max="120" :value="crosshair.radiusPx"
+                @change="crosshair.radiusPx = crosshairNumber($event, crosshair.radiusPx, 1, 120)" /></label>
+              <label>最小命中像素<input type="number" min="1" max="500" :value="crosshair.minPixels"
+                @change="crosshair.minPixels = crosshairNumber($event, crosshair.minPixels, 1, 500)" /></label>
+              <label v-if="crosshair.mode === 'dynamic'">最大漂移 (px)<input type="number" min="1" max="40" :value="crosshair.maxOffsetPx"
+                @change="crosshair.maxOffsetPx = crosshairNumber($event, crosshair.maxOffsetPx, 1, 40)" /></label>
+              <label>抗闪烁容错帧数<input type="number" min="0" max="6" :value="crosshair.graceFrames"
+                @change="crosshair.graceFrames = crosshairNumber($event, crosshair.graceFrames, 0, 6)" /></label>
+            </div>
+          </div>
+
+          <div class="subpanel">
+            <div class="subpanel-head">
+              <p class="subpanel-title">准星颜色列表（最多 8 种）</p>
+              <div class="button-group" aria-label="添加准星颜色预设">
+                <button v-for="preset in crosshairPresets" :key="preset.name" type="button" class="button compact"
+                  :disabled="crosshair.colors.length >= 8" @click="addCrosshairColor(preset)">+ {{ preset.name }}</button>
+              </div>
+            </div>
+            <div class="color-rows">
+              <div v-for="color in crosshair.colors" :key="color.id" class="color-row">
+                <label class="key-chip" :class="{ down: color.enabled }"><input v-model="color.enabled" type="checkbox" />启用 {{ color.name }}</label>
+                <label class="color-swatch-wrap">
+                  <input type="color" :value="crosshairHex(color.rgb)" :aria-label="'编辑' + color.name + '颜色'"
+                    @input="editCrosshairColor(color, $event)" />
+                  <span>{{ color.rgb.join(' / ') }}</span>
+                </label>
+                <label class="color-tol">容差
+                  <input type="number" min="0" max="150" :value="color.tolerance"
+                    @change="color.tolerance = crosshairNumber($event, color.tolerance, 0, 150)" />
+                </label>
+                <button type="button" class="button compact" @click="startCrosshairSample(color)">从画面取色</button>
+                <button type="button" class="button compact danger" :aria-label="'删除' + color.name + '颜色'"
+                  @click="crosshair.colors = crosshair.colors.filter(item => item.id !== color.id)">删除</button>
+              </div>
+            </div>
+            <p v-if="!crosshair.colors.some(color => color.enabled)" class="status">启用至少一种颜色后才能命中。</p>
+          </div>
+
           <p v-if="crosshairSampleMessage" class="status" role="status">{{ crosshairSampleMessage }}</p>
           <p v-if="crosshairSyncError" class="status fault" role="alert">准星检测设置同步失败，详情见运行日志。</p>
         </section>
-        <section class="card">
-          <h2>启用的 YOLO 类别</h2>
-          <div class="key-list">
-            <label v-for="id in classIds" :key="id" class="key-chip">
-              <input v-model="enabledClasses" type="checkbox" :value="id" />类别 {{ id }}
-            </label>
-          </div>
-          <p class="status">当前推理帧检测框 {{ inference?.count ?? '—' }}</p>
-        </section>
-        <section class="card">
-          <h2>{{ profile.name }} · 筛选与优先级</h2>
-          <label>类别范围
-            <select v-model="profile.scope"><option value="all">全部已启用类别</option>
-              <option value="single">单类别</option><option value="custom">自定义多类别</option>
-            </select>
-          </label>
-          <label v-if="profile.scope === 'single'">选择类别
-            <select v-model="profile.single"><option v-for="id in classIds" :key="id" :value="id">类别 {{ id }}</option></select>
-          </label>
-          <div v-if="profile.scope === 'custom'" class="key-list">
-            <label v-for="id in classIds" :key="id" class="key-chip">
-              <input v-model="profile.classes" type="checkbox" :value="id" />类别 {{ id }}
-            </label>
-          </div>
-          <label>目标优先级
-            <select v-model="profile.priority"><option value="closest">距画面中心最近</option>
-              <option value="confidence">置信度最高</option><option value="largest">目标框最大</option>
-            </select>
-          </label>
-          <div class="form-fields">
-            <label>最低置信度 (%)<input v-model.number="profile.confidence" type="number" min="55" max="100" /></label>
-            <label>最大有效半径 (%)<input v-model.number="profile.rangePercent" type="number" min="1" max="100"
-              @change="profile.dynamicRange !== undefined && (profile.dynamicRange = Math.min(profile.dynamicRange, profile.rangePercent))" /></label>
-            <label class="key-chip"><input type="checkbox" :checked="profile.dynamicRange !== undefined"
-              @change="profile.dynamicRange = ($event.target as HTMLInputElement).checked ? Math.min(50, profile.rangePercent) : undefined" />按目标速度扩展有效范围</label>
-            <label v-if="profile.dynamicRange !== undefined">动态起始半径 (%)
-              <input v-model.number="profile.dynamicRange" type="number" min="1" :max="profile.rangePercent" />
-            </label>
-            <label>切换目标确认帧数<input v-model.number="profile.switchConfirmFrames" type="number" min="1" max="8" /></label>
-            <label>目标遮挡等待（ms）<input v-model.number="profile.lostWaitMs" type="number" min="0" max="500" /></label>
-            <label>锁定点水平偏移 (%)<input v-model.number="profile.anchorX" type="number" min="-50" max="50" /></label>
-            <label>锁定点垂直偏移 (%)<input v-model.number="profile.anchorY" type="number" min="-50" max="50" /></label>
-            <label>原始 NDI 准星 X (%)<input v-model.number="profile.referenceX" type="number" min="0" max="100" /></label>
-            <label>原始 NDI 准星 Y (%)<input v-model.number="profile.referenceY" type="number" min="0" max="100" /></label>
-          </div>
-          <p class="status">偏移按检测框大小换算。有效半径 100% 等于画面短边的一半。置信度最低 55% 为当前检测后端的输出阈值。</p>
-          <details>
-            <summary>各类别置信度、优先级和偏移</summary>
-            <p class="status">阈值留空时用方案阈值。初次选目标时，优先级数字越大越优先。</p>
-            <div v-for="id in classIds" :key="id" class="form-fields">
-              <label>类别 {{ id }} 阈值 (%)
-                <input v-if="profile.classRules[id]" v-model.number="profile.classRules[id].threshold" type="number" min="55" max="100" />
-              </label>
-              <label>类别 {{ id }} 优先级
-                <input v-if="profile.classRules[id]" v-model.number="profile.classRules[id].priority" type="number" min="-100" max="100" />
-              </label>
-              <template v-if="profile.classRules[id]">
-                <label class="key-chip"><input type="checkbox" :checked="!!profile.classRules[id].anchor"
-                  @change="profile.classRules[id].anchor = ($event.target as HTMLInputElement).checked ? [profile.anchorX, profile.anchorY] : undefined" />类别 {{ id }} 自定义偏移</label>
-                <template v-if="profile.classRules[id].anchor">
-                  <label>X 偏移 (%)<input v-model.number="profile.classRules[id].anchor![0]" type="number" min="-50" max="50" /></label>
-                  <label>Y 偏移 (%)<input v-model.number="profile.classRules[id].anchor![1]" type="number" min="-50" max="50" /></label>
-                </template>
-              </template>
-            </div>
-          </details>
-        </section>
-      </div>
 
-      <div v-else-if="page === '鼠标控制'" class="settings-grid">
-        <section class="card">
-          <h2>跟随控制</h2>
-          <p class="status">准星 · {{ crosshairStatus }}</p>
-          <label>运行模式
-            <select v-model="controlMode">
-              <option value="dry_run">只读测试（不会移动鼠标）</option>
-              <option value="calibration">单步校准</option>
-              <option v-if="!holdDiagnostics" value="real">真实跟随</option>
-            </select>
-          </label>
-          <p v-if="controlMode === 'dry_run'" class="status">此模式只计算候选位移。</p>
-          <div v-if="controlMode === 'real'" class="real-start-panel">
-            <h3>{{ dryRun.mode === 'real' ? '已启用的待命方案' : '将启用的待命方案' }}</h3>
-            <ul v-if="realStandbyProfiles.length" class="standby-list" aria-label="真实跟随待命方案">
-              <li v-for="entry in dryRun.mode === 'real' ? armedProfiles : realStandbyProfiles" :key="entry.id"
-                class="key-chip" :class="{ down: dryRun.profile_id === entry.id }"
-                :aria-current="dryRun.profile_id === entry.id ? 'true' : undefined">
-                <strong>{{ entry.name }}</strong> · {{ profileKeys(entry.mask) || '未设置热键' }}
-                · {{ entry.maskAxes ? '屏蔽 X/Y' : '保留 X/Y' }}
-                · {{ crosshair.enabled && entry.useCrosshairCheck ? '准星门控开启' : '准星门控关闭' }}
-              </li>
-            </ul>
-            <p v-if="enabledToggleProfiles.length" class="status">按键切换方案仅用于只读测试，不参与真实跟随待命。</p>
-            <p v-if="realStartBlocked && dryRun.mode !== 'real'" id="real-start-blocked" class="status fault">{{ realStartBlocked }}</p>
-            <p v-else-if="waitingForRelease" class="status" role="status">请松开全部待命热键。必要时轻动设备 A 的鼠标以刷新按键报文。</p>
-            <p v-else class="status" role="status">{{ dryRun.mode === 'real' ? dryRun.reason : '开始后，看到等待热键的提示再按下。' }}</p>
-            <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
-            <p v-if="reusableCalibration && dryRun.mode !== 'real'" class="status">若设备 A 的桌面仍为 {{ reusableCalibration.desktop?.join(' × ') }}，可直接使用之前的校准。</p>
+        <div class="column-stack">
+          <section class="card">
+            <div class="card-head">
+              <h2>KMBox 单步实测校准</h2>
+              <button class="button compact" type="button" :disabled="dryRun.mode === 'real' || realArming || startingWork" @click="openKmBoxAcceptance">打开单步校准工具</button>
+            </div>
+            <p class="status">在设备 A 普通桌面执行 +10 水平与 +10 垂直单次移动测试，填入 NDI 图像下观测到的有符号位移像素。</p>
+            <p v-if="boxError" class="status fault" role="alert">{{ boxError }}</p>
+            <div class="form-grid">
+              <label>水平实测像素<input v-model.number="observedX" type="number" step="any" /></label>
+              <label>垂直实测像素<input v-model.number="observedY" type="number" step="any" /></label>
+              <label>设备 A 桌面宽 (px)<input v-model.number="desktopWidth" type="number" min="1" /></label>
+              <label>设备 A 桌面高 (px)<input v-model.number="desktopHeight" type="number" min="1" /></label>
+            </div>
             <div class="button-group">
-              <button class="button primary" type="button" :disabled="!ready || !!realStartBlocked || startingWork || realArming || dryRun.mode === 'real'"
-                :aria-describedby="realStartBlocked ? 'real-start-blocked' : undefined" @click="armReal">
-                {{ waitingForRelease ? '等待松键…' : realArming ? '正在启动…' : dryRun.mode === 'real' ? '已开启' : '开始真实跟随' }}
+              <button class="button primary" type="button" :disabled="observedX === '' || observedY === ''" @click="applyCalibration">
+                保存到「{{ profile.name }}」
               </button>
-              <button v-if="realArming" class="button" type="button" @click="setDryRun(false)">取消启动</button>
-              <button v-if="reusableCalibration && !realArming && dryRun.mode !== 'real'" class="button" type="button" @click="reuseCalibration">沿用已保存的校准</button>
+              <button v-if="reusableCalibration && dryRun.mode !== 'real'" class="button" type="button" @click="reuseCalibration">
+                沿用已有校准
+              </button>
               <button v-if="standbyCalibrationSource && !realArming && dryRun.mode !== 'real'" class="button" type="button"
-                @click="reuseStandbyCalibration">一键将当前校准应用到全部待命方案</button>
-              <button v-if="!realArming && dryRun.mode !== 'real'" class="button" type="button" @click="page = '热键管理'">管理待命方案</button>
+                @click="reuseStandbyCalibration">一键应用到全部待命方案</button>
             </div>
-          </div>
-          <details class="advanced-motion">
-          <summary>高级移动参数</summary>
-          <div class="form-fields">
-            <label>水平校准比例<input v-model.number="profile.gainX" type="number" min="0.01" max="10" step="0.01" /></label>
-            <label>垂直校准比例<input v-model.number="profile.gainY" type="number" min="0.01" max="10" step="0.01" /></label>
-            <label>真实跟随 X 增益<input v-model.number="profile.trackingGain[0]" type="number" min="0.01" max="2" step="0.01" /></label>
-            <label>真实跟随 Y 增益<input v-model.number="profile.trackingGain[1]" type="number" min="0.01" max="2" step="0.01" /></label>
-            <label>快速吸附增益<input v-model.number="profile.motion.acquisitionGain" type="number" min="1" max="8" step="0.1" /></label>
-            <label>吸附转跟随距离（NDI 像素）<input v-model.number="profile.motion.transitionPx" type="number" min="1" max="160" step="0.1" /></label>
-            <label>平滑跟随算法<select v-model="profile.motion.algorithm"><option value="pd">PD</option><option value="p">P</option></select></label>
-            <template v-if="profile.motion.algorithm === 'pd'">
-              <label>X 微分时间（ms）<input v-model.number="profile.motion.derivativeMs[0]" type="number" min="0" max="120" /></label>
-              <label>Y 微分时间（ms）<input v-model.number="profile.motion.derivativeMs[1]" type="number" min="0" max="120" /></label>
-            </template>
-            <label>预测时长（ms，0 关闭）<input v-model.number="profile.motion.predictionMs" type="number" min="0" max="80" /></label>
-            <label>近目标减速半径（px，0 关闭）<input v-model.number="profile.motion.slowRadiusPx" type="number" min="0" max="160" /></label>
-            <label class="key-chip"><input v-model="profile.motion.adaptive" type="checkbox" />自适应平滑</label>
-            <label>单轴上限<input v-model.number="profile.maxStep" type="number" min="1" max="24" /></label>
-            <label>死区（NDI 像素）<input v-model.number="profile.deadZonePx" type="number" min="0" max="96" step="0.1" /></label>
-            <label>平滑半衰期（ms）<input v-model.number="profile.smoothHalfLifeMs" type="number" min="0" max="150" step="0.1" /></label>
-            <label>真实跟随速度上限（单位/秒）<input v-model.number="profile.maxSpeed" type="number" min="90" max="1200" /></label>
-            <label>真实跟随加速度上限（单位/秒²）<input v-model.number="profile.acceleration" type="number" min="1" max="20000" /></label>
-            <label class="key-chip"><input type="checkbox" :checked="!!profile.deadZoneAxes"
-              @change="profile.deadZoneAxes = ($event.target as HTMLInputElement).checked ? [profile.deadZonePx, profile.deadZonePx] : undefined" />分开设置 X/Y 死区</label>
-            <template v-if="profile.deadZoneAxes">
-              <label>水平死区（NDI 像素）<input v-model.number="profile.deadZoneAxes[0]" type="number" min="0" max="96" step="0.1" /></label>
-              <label>垂直死区（NDI 像素）<input v-model.number="profile.deadZoneAxes[1]" type="number" min="0" max="96" step="0.1" /></label>
-            </template>
-          </div>
-          <div class="key-list">
-            <label class="key-chip"><input v-model="profile.invertX" type="checkbox" />反转水平轴</label>
-            <label class="key-chip"><input v-model="profile.invertY" type="checkbox" />反转垂直轴</label>
-          </div>
-          <p class="status">在「目标识别」中按设备 A 的原始 NDI 帧设置准星。居中时 X、Y 都填 50%。</p>
-          </details>
-          <div class="button-group">
-            <button v-if="controlMode === 'dry_run' && !holdDiagnostics" class="button primary" :disabled="!ready || startingWork || configBusy || !!realStartBlocked" @click="startRealFromOverview">开始真实跟随</button>
-            <button v-if="controlMode === 'dry_run'" class="button" :disabled="!ready || dryRun.armed || dryRun.mode === 'real'" @click="setDryRun(true)">只计算位移</button>
-            <button class="button" :disabled="!dryRun.armed && dryRun.mode !== 'real'" @click="setDryRun(false)">停止</button>
-          </div>
-          <p class="status" :class="{ fault: dryError || profileError || dryRun.state === 'Fault' }">{{ dryError || profileError || dryRun.reason }}</p>
-          <p v-if="dryRun.last_stop" class="status">上次停止 · {{ new Date(dryRun.last_stop.at_ms).toLocaleTimeString() }} · {{ dryRun.last_stop.reason }}</p>
-        </section>
-        <section class="card">
-          <h2>{{ dryRun.mode === 'real' ? '真实跟随结果' : '只读候选位移' }}</h2>
-          <div v-if="rangeDiagram" class="range-diagram" role="img" aria-label="NDI 有效范围示意"
-            :style="{ aspectRatio: rangeDiagram.aspectRatio }">
-            <span class="range-circle" :style="rangeDiagram.ring"></span>
-            <span v-if="rangeDiagram.anchor" class="range-anchor" :style="rangeDiagram.anchor"></span>
-          </div>
-          <p v-if="dryRun.event_hold_age_ms != null" class="status">按上次事件保持 · 距按键报文 {{ (dryRun.event_hold_age_ms / 1000).toFixed(1) }} 秒</p>
-          <div class="readout">{{ candidate ? candidate.relative.join(' , ') : '—' }} <small>dx / dy</small></div>
-          <dl class="state-list">
-            <div><dt>触发方案</dt><dd>{{ dryRun.profile_name ?? '—' }}</dd></div>
-            <div v-if="dryRun.mode === 'real'"><dt>控制阶段</dt><dd>{{ candidate?.control_phase === 'acquisition' ? '快速吸附' : candidate?.control_phase === 'tracking' ? '平滑跟随' : '—' }}</dd></div>
-            <div><dt>检测类别</dt><dd>{{ candidate ? `${candidate.class} · ${format(candidate.score * 100)}%` : '—' }}</dd></div>
-            <div><dt>选择原因</dt><dd>{{ candidate?.selection_reason ?? '—' }}</dd></div>
-            <div><dt>锁定编号</dt><dd>{{ candidate?.lock_id ?? '—' }}</dd></div>
-            <div><dt>Track ID</dt><dd>{{ candidate?.track_id ?? '—' }}</dd></div>
-            <div><dt>目标速度 X/Y</dt><dd>{{ candidate ? candidate.target_velocity_px_s.map(v => format(v)).join(' / ') + ' px/s' : '—' }}</dd></div>
-            <div><dt>当前有效半径</dt><dd>{{ candidate ? format(candidate.range_px) + ' px' : '—' }}</dd></div>
-            <div><dt>已调度 / 已过期</dt><dd>{{ dryRun.scheduled ?? 0 }} / {{ dryRun.expired ?? 0 }}</dd></div>
-            <div><dt>最近一次队列等待</dt><dd>{{ format(dryRun.queue_ms, 2) }} ms</dd></div>
-            <div><dt>检测框中心</dt><dd>{{ candidate?.center.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
-            <div><dt>锁定点</dt><dd>{{ candidate?.anchor.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
-            <div><dt>参考点</dt><dd>{{ candidate?.reference.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
-            <div><dt>归一化坐标</dt><dd>{{ candidate?.normalized.map(v => format(v, 3)).join(', ') ?? '—' }}</dd></div>
-            <div><dt>参考偏移</dt><dd>{{ candidate?.offset.map(v => format(v)).join(', ') ?? '—' }}</dd></div>
-            <div><dt>实际换算比例 X/Y</dt><dd>{{ candidate?.signed_scale.map(v => format(v, 6)).join(' / ') ?? '—' }}</dd></div>
-            <div><dt>选择与计算耗时</dt><dd>{{ candidate ? `${format(candidate.decision_ms, 3)} ms` : '—' }}</dd></div>
-            <div><dt>接收到候选位移</dt><dd>{{ candidate ? `${candidate.latency_ms} ms` : '—' }}</dd></div>
-          </dl>
-        </section>
-        <section class="card">
-          <h2>应用手动校准测量</h2>
-          <p class="status">在设备 A 的普通桌面完成 +10 水平与 +10 垂直单次测试。验收窗口提供五键状态和「紧急停止」按钮。</p>
-          <button v-if="controlMode === 'calibration'" class="button" type="button" @click="openKmBoxAcceptance">打开单步校准</button>
-          <p v-if="boxError" class="status fault" role="alert">{{ boxError }}</p>
-          <p class="status">测量时使用 NDI 图像坐标，完成后填写有符号位移。</p>
-          <div class="form-fields">
-            <label>水平实测像素<input v-model.number="observedX" type="number" step="any" /></label>
-            <label>垂直实测像素<input v-model.number="observedY" type="number" step="any" /></label>
-            <label>设备 A 桌面宽（像素）<input v-model.number="desktopWidth" type="number" min="1" /></label>
-            <label>设备 A 桌面高（像素）<input v-model.number="desktopHeight" type="number" min="1" /></label>
-          </div>
-          <button class="button" :disabled="observedX === '' || observedY === ''" @click="applyCalibration">换算并保存到当前方案</button>
-          <p v-if="calibrationStatus" class="status" :class="{ fault: calibrationFailed }" aria-live="polite">{{ calibrationStatus }}</p>
-        </section>
+            <p v-if="calibrationStatus" class="status" :class="{ fault: calibrationFailed }" aria-live="polite">{{ calibrationStatus }}</p>
+
+            <div v-if="realStandbyProfiles.length" class="subpanel">
+              <div class="subpanel-head"><p class="subpanel-title">各待命方案校准匹配状态</p></div>
+              <ul class="standby-list">
+                <li v-for="entry in realStandbyProfiles" :key="entry.id" class="standby-row">
+                  <span class="standby-name">{{ entry.name }}</span>
+                  <span class="pill" :class="hasCurrentCalibration(entry) ? 'ok' : 'warn'">
+                    {{ hasCurrentCalibration(entry) ? '已匹配当前环境' : '待校准' }}
+                  </span>
+                </li>
+              </ul>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>有效识别范围示意 · {{ profile.name }}</h2>
+              <span class="hint">准星 {{ profile.referenceX }}% / {{ profile.referenceY }}%</span>
+            </div>
+            <div class="diagram-row">
+              <div class="range-diagram" role="img" aria-label="NDI 有效范围示意" :style="{ aspectRatio: rangeDiagram.aspectRatio }">
+                <span class="range-circle" :style="rangeDiagram.ring"></span>
+                <span v-if="rangeDiagram.anchor" class="range-anchor" :style="rangeDiagram.anchor"></span>
+              </div>
+              <div class="stack">
+                <p class="status">有效半径：{{ profile.rangePercent }}%</p>
+                <p v-if="profile.dynamicRange !== undefined" class="status">动态起始半径：{{ profile.dynamicRange }}%</p>
+                <p v-if="rangeDiagram.offlineFallback" class="hint">未连接 NDI 视频，当前按 1:1 比例预览；接入视频后自动同步实测分辨率。</p>
+                <p class="hint">若需微调该方案的参考点或识别半径，请切换到「方案配置」。</p>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
 
-      <section v-else class="card activity">
-        <div class="section-toolbar">
-          <h2>运行日志</h2>
-          <button class="button" type="button" :aria-pressed="deviceAOperation" @click="markDeviceAOperation">
-            {{ deviceAOperation ? '记录设备 A 操作结束' : '记录设备 A 操作开始' }}
-          </button>
-          <button class="button" type="button" :disabled="!logs.length" @click="exportLog">导出日志</button>
+      <!-- ==================== 运行日志 ==================== -->
+      <section v-else class="card">
+        <div class="card-head">
+          <h2>运行事件日志（最近 {{ visibleLogs.length }} / {{ logs.length }} 条）</h2>
+          <div class="button-group">
+            <button type="button" class="button compact" :class="{ primary: logFilter === 'all' }" @click="logFilter = 'all'">全部</button>
+            <button type="button" class="button compact" :class="{ danger: logFilter === 'error' }" @click="logFilter = 'error'">
+              仅异常 ({{ errorLogCount }})
+            </button>
+            <button class="button compact" type="button" :aria-pressed="deviceAOperation" @click="markDeviceAOperation">
+              {{ deviceAOperation ? '结束设备 A 操作标记' : '开始设备 A 操作标记' }}
+            </button>
+            <button class="button compact" type="button" :disabled="!logs.length" @click="exportLog">导出日志</button>
+          </div>
         </div>
         <p v-if="logPath" class="status" aria-live="polite">日志已保存到 {{ logPath }}</p>
         <p v-if="logError" class="status fault" role="alert">{{ logError }}</p>
-        <p v-if="!logs.length" class="status">暂无运行日志</p>
-        <ul v-else class="log-lines" aria-label="最近 200 条运行事件">
-          <li v-for="(entry, index) in logs.slice(-200).reverse()" :key="index" :class="{ fault: entry.level === 'error' }">
-            <time :datetime="entry.at.toISOString()">{{ entry.at.toLocaleTimeString('zh-CN', { hour12: false }) }}</time>
-            <span>{{ entry.text }}</span>
-          </li>
-        </ul>
+        <div class="log-console-box">
+          <p v-if="!visibleLogs.length" class="log-empty">{{ logs.length ? '当前筛选条件下无日志记录' : '暂无运行日志' }}</p>
+          <ul v-else class="log-lines" aria-label="最近 200 条运行事件">
+            <li v-for="(entry, index) in visibleLogs" :key="index" :class="{ fault: entry.level === 'error' }">
+              <time :datetime="entry.at.toISOString()">{{ entry.at.toLocaleTimeString('zh-CN', { hour12: false }) }}</time>
+              <span>{{ entry.text }}</span>
+            </li>
+          </ul>
+        </div>
       </section>
     </main>
   </div>

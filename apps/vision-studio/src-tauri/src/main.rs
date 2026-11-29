@@ -333,11 +333,13 @@ fn send_monitor(app: AppHandle, state: State<MonitorState>, dry_run: State<DryRu
         if cfg!(feature = "kmbox-hold-diagnostics") { return Err("本测试包只使用 KMBox NET 原始五键报文".into()); }
         dry_run.update(AutomationController::confirmation_changed);
     } else if let MonitorCommand::Connect { uuid, .. } = &command {
-        dry_run.update(|gate| {
+        let normalized = uuid.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_uppercase();
+        if let Ok(mut gate) = dry_run.gate.lock() {
+            gate.movement.driver.can_connect(&normalized)?;
             let update = gate.request_device(uuid);
             gate.movement.driver.reset_connection();
-            update
-        });
+            dry_run.event(update);
+        }
     } else if !matches!(&command, MonitorCommand::TraceWire) {
         dry_run.update(AutomationController::monitor_changed);
     }

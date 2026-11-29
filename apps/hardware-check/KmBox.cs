@@ -87,6 +87,7 @@ namespace VisionHardwareCheck
         volatile bool autoHold;
         bool pendingAuto;
         uint mouseMask;
+        long lastLink = -1;
         volatile string axisStatus = "unavailable";
 #endif
         volatile bool closing, halted, closeRequested;
@@ -103,7 +104,7 @@ namespace VisionHardwareCheck
 
         internal sealed class Snapshot
         {
-            internal bool Connected, Monitoring, Halted, Busy, Combo;
+            internal bool Connected, Monitoring, Halted, Busy, Combo, HoldLatched;
             internal int Buttons = -1, Count, Reports, LongestGap, HeartbeatAcks;
             internal bool TraceActive;
             internal long Age = -1;
@@ -454,11 +455,15 @@ namespace VisionHardwareCheck
         {
 #if KMBOX_AUTO_TRACKING
             if (mask != AutoHotkey || !autoAllowed || axisStatus != "masked") return false;
+            var current = Current;
+            bool linkHeld = current.HoldLatched;
+#else
+            bool linkHeld = false;
 #endif
             long utc = EpochMs(PreciseUtcNow());
             if (id <= 0 || mask < 1 || mask > 31 || number <= 0 || x < -24 || x > 24 || y < -24 || y > 24 ||
                 expiresAtMs <= utc || expiresAtMs - utc > 45 || reportAtMs > utc || reportAtMs <= 0 ||
-                utc - reportAtMs > ReportTimeoutMs) return false;
+                (!linkHeld && utc - reportAtMs > ReportTimeoutMs)) return false;
             return QueueRelative(x, y, 24, clock.ElapsedMilliseconds + (expiresAtMs - utc), () =>
             {
 #if KMBOX_AUTO_TRACKING
@@ -470,7 +475,12 @@ namespace VisionHardwareCheck
 
         bool PhysicalHold(int mask, int number, long reportAtMs)
         {
-            if (monitor == null || !IsFresh() || reportAtMs <= monitorEpochMs || number <= 0 || number > reportCount ||
+#if KMBOX_AUTO_TRACKING
+            bool fresh = IsFresh() || (autoAllowed && autoHold && StationaryHoldAlive());
+#else
+            bool fresh = IsFresh();
+#endif
+            if (monitor == null || !fresh || reportAtMs <= monitorEpochMs || number <= 0 || number > reportCount ||
                 reportAtMs > EpochMs(lastReportAt) || (number == reportCount && reportAtMs != EpochMs(lastReportAt)) ||
                 (buttons & mask) != mask || monitor.Poll(0, SelectMode.SelectRead)) return false;
             for (int bit = 0; bit < releasedAtReport.Length; ++bit)
@@ -497,7 +507,7 @@ namespace VisionHardwareCheck
                 if (id != 0)
                 {
                     if (!autoAllowed || axisStatus != "masked" || !current.Connected || !current.Monitoring ||
-                        current.Buttons < 0 || current.Age > ReportTimeoutMs) return false;
+                        current.Buttons < 0 || (!current.HoldLatched && current.Age > ReportTimeoutMs)) return false;
                 }
                 else
 #endif
@@ -511,7 +521,11 @@ namespace VisionHardwareCheck
                     if (version != stopVersion || halted || closing || closeRequested) return "已急停或断开";
                     if (command == null || monitor == null) return "命令连接或物理监控已关闭";
                     if (clock.ElapsedMilliseconds >= expiresAt) return "位移期限已过";
+#if KMBOX_AUTO_TRACKING
+                    if (requireFreshReport && !IsFresh() && !(id != 0 && StationaryHoldAlive())) return "物理报文已过期";
+#else
                     if (requireFreshReport && !IsFresh()) return "物理报文已过期";
+#endif
                     return inputPermits != null && !inputPermits() ? "按住授权已失效" : null;
                 };
                 Func<bool> canSend = () => blocked() == null;
@@ -637,6 +651,18 @@ namespace VisionHardwareCheck
 
         bool IsFresh() { return lastReport >= 0 && clock.ElapsedMilliseconds - lastReport <= ReportTimeoutMs; }
 
+#if KMBOX_AUTO_TRACKING
+        bool LinkFresh()
+        {
+            return command != null && lastLink >= 0 && clock.ElapsedMilliseconds - lastLink <= ReportTimeoutMs;
+        }
+
+        bool StationaryHoldAlive()
+        {
+            return monitor != null && !halted && !closing && lastReport >= 0 && buttons > 0 && LinkFresh();
+        }
+#endif
+
         void DrainReports()
         {
             if (monitor == null) return;
@@ -699,15 +725,20 @@ namespace VisionHardwareCheck
         void UpdateCombo()
         {
             bool fresh = IsFresh();
+#if KMBOX_AUTO_TRACKING
+            bool heldFresh = fresh || StationaryHoldAlive();
+#else
+            bool heldFresh = fresh;
+#endif
             bool both = (buttons & LeftRight) == LeftRight;
 #if KMBOX_AUTO_TRACKING
-            if (autoAllowed && autoHold && (!fresh || !both))
+            if (autoAllowed && autoHold && (!heldFresh || !both))
             {
                 StopAuto();
-                log(fresh ? "组合键已松开，真实跟随许可已撤销" : "物理按键报文已过期，真实跟随许可已撤销，请重新武装");
+                log(heldFresh ? "组合键已松开，真实跟随许可已撤销" : "KMBox 连接应答或物理报文已过期，真实跟随许可已撤销，请重新武装");
             }
 #endif
-            bool eligible = fresh && !halted && !closing;
+            bool eligible = heldFresh && !halted && !closing;
             if (!eligible) comboReady = false;
             else if (!both) comboReady = true;
             bool active = eligible && comboReady && both;
@@ -717,22 +748,37 @@ namespace VisionHardwareCheck
                 if (active) log("组合键成立 #" + (++count) + "，只读");
                 else log(eligible ? "组合键退出：已观测到至少一键松开" : "组合键退出：监控过期或已停止");
             }
-            if (monitor != null && lastReport >= 0 && !fresh && monitorStatus != "报文超时")
+            if (monitor != null && lastReport >= 0 && !fresh)
             {
-                monitorStatus = "报文超时";
-#if KMBOX_CALIBRATION
-                const string state = "按键状态未知，组合键退出。手动校准仍需逐次启用。";
-#elif KMBOX_READONLY
-                const string state = "KMBox 原始按键状态未知，盒子侧组合退出。";
-#else
-                const string state = "按键状态未知，移动锁止。";
+#if KMBOX_AUTO_TRACKING
+                if (heldFresh)
+                {
+                    if (monitorStatus != "连接心跳保持按住")
+                    {
+                        monitorStatus = "连接心跳保持按住";
+                        if (wireTrace != null) Trace(PreciseUtcNow(), "stationary_hold_latched local_sequence=" + reportCount +
+                            " last_mask=" + buttons + " age_ms=" + (clock.ElapsedMilliseconds - lastReport));
+                    }
+                }
+                else
 #endif
-                if (wireTrace != null) Trace(PreciseUtcNow(), "physical_expired local_sequence=" + reportCount +
-                    " last_mask=" + buttons + " age_ms=" + (clock.ElapsedMilliseconds - lastReport) + " expired=true reason=no_fresh_physical_report");
-                log("物理报文 " + ReportTimeoutMs + " ms 内未更新；" + state + "最近静止持键段 " +
-                    stationaryReports + " 包 / " + stationaryDuration + " ms，最大间隔 " + stationaryMaxGap + " ms" +
-                    "。上次物理报文 #" + reportCount + "，按键掩码 " + buttons +
-                    "；此后监控心跳应答 " + heartbeatAcksSinceReport + " 次");
+                if (monitorStatus != "报文超时")
+                {
+                    monitorStatus = "报文超时";
+#if KMBOX_CALIBRATION
+                    const string state = "按键状态未知，组合键退出。手动校准仍需逐次启用。";
+#elif KMBOX_READONLY
+                    const string state = "KMBox 原始按键状态未知，盒子侧组合退出。";
+#else
+                    const string state = "按键状态未知，移动锁止。";
+#endif
+                    if (wireTrace != null) Trace(PreciseUtcNow(), "physical_expired local_sequence=" + reportCount +
+                        " last_mask=" + buttons + " age_ms=" + (clock.ElapsedMilliseconds - lastReport) + " expired=true reason=no_fresh_physical_report");
+                    log("物理报文 " + ReportTimeoutMs + " ms 内未更新；" + state + "最近静止持键段 " +
+                        stationaryReports + " 包 / " + stationaryDuration + " ms，最大间隔 " + stationaryMaxGap + " ms" +
+                        "。上次物理报文 #" + reportCount + "，按键掩码 " + buttons +
+                        "；此后监控心跳应答 " + heartbeatAcksSinceReport + " 次");
+                }
             }
         }
 
@@ -774,6 +820,9 @@ namespace VisionHardwareCheck
                     if (size >= HeaderSize && Read32(reply, 8) == packetId && Read32(reply, 12) == opcode)
                     {
                         linkAt = PreciseUtcNow();
+#if KMBOX_AUTO_TRACKING
+                        lastLink = clock.ElapsedMilliseconds;
+#endif
                         if (stage == "监控心跳" || stage == "监控心跳重试")
                         {
                             heartbeatAcks++;
@@ -864,15 +913,24 @@ namespace VisionHardwareCheck
             }
             command = null;
             linkAt = default(DateTime);
+#if KMBOX_AUTO_TRACKING
+            lastLink = -1;
+#endif
             monitorCleanupPort = 0;
         }
 
         void Publish()
         {
+#if KMBOX_AUTO_TRACKING
+            bool holdLatched = IsFresh() || StationaryHoldAlive();
+#else
+            bool holdLatched = IsFresh();
+#endif
             snapshot = new Snapshot
             {
                 Connected = command != null && connection == "盒子已应答", Monitoring = monitor != null,
-                Halted = halted, Busy = busy, Combo = combo, Buttons = IsFresh() ? buttons : -1, Count = count,
+                Halted = halted, Busy = busy, Combo = combo, HoldLatched = holdLatched,
+                Buttons = holdLatched ? buttons : -1, Count = count,
                 Reports = reportCount, LongestGap = longestGap, Age = lastReport < 0 ? -1 : clock.ElapsedMilliseconds - lastReport,
                 HeartbeatAcks = heartbeatAcks, TraceActive = wireTrace != null,
                 LastReportAt = lastReportAt, LinkAt = linkAt, Connection = connection, Monitor = monitorStatus,

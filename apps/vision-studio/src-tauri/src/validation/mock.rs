@@ -299,8 +299,8 @@ fn setup_real() -> AutomationController<MockKmBox> {
 
 #[test]
 fn real_tracking_requires_the_selected_profile_and_one_class() {
-    for (id, classes) in [(2, json!([1])), (1, Value::Null)] {
-        let mut gate = real_gate(3, classes);
+    for (id, mask, classes) in [(2, 3, json!([1])), (1, 3, Value::Null), (1, 1, json!([1]))] {
+        let mut gate = real_gate(mask, classes);
         send_frame(&mut gate, 1, &FIRST);
         gate.buttons(&physical_input(0, 1));
         assert!(gate.arm_real(id).is_err());
@@ -314,15 +314,17 @@ fn real_tracking_waits_for_mask_ack_and_releases_before_late_ack() {
     assert!(!gate.movement.driver.takeover_requested);
     gate.buttons(&physical_input(3, 2));
     assert!(gate.movement.driver.takeover_requested);
-    send_frame(&mut gate, 2, &FIRST);
+    send_frame(&mut gate, 2, &[]);
+    assert_eq!(gate.snapshot()["state"], "Armed");
     send_frame(&mut gate, 3, &FIRST);
+    send_frame(&mut gate, 4, &FIRST);
     assert!(gate.target_sample().is_some());
     assert!(!gate.movement.has_pending());
     gate.tick();
     assert!(gate.movement.driver.sent.is_empty());
     gate.buttons(&physical_input(0, 3));
     gate.movement.driver.delay_takeover_ack = false;
-    send_frame(&mut gate, 4, &FIRST);
+    send_frame(&mut gate, 5, &FIRST);
     gate.tick();
     assert!(!gate.movement.driver.takeover_requested);
     assert!(gate.movement.driver.sent.is_empty());
@@ -431,6 +433,40 @@ fn stale_326ms_frame_clears_real_queue_and_cannot_rearm() {
 }
 
 #[test]
+#[cfg(not(feature = "kmbox-hold-diagnostics"))]
+fn real_tracking_holds_stationary_while_link_is_alive_and_faults_on_link_loss() {
+    let mut gate = setup_real();
+    gate.buttons(&physical_input(3, 2));
+    send_frame(&mut gate, 2, &FIRST);
+    send_frame(&mut gate, 3, &FIRST);
+    assert!(gate.target_sample().is_some());
+    let mut stationary = input(3, 1500);
+    stationary["link_at_ms"] = json!(now_ms());
+    gate.expire_report_for_test();
+    assert!(gate.buttons(&stationary).is_none());
+    assert!(gate.tick().is_none());
+    assert_eq!(gate.snapshot()["state"], "Running");
+    assert_eq!(gate.snapshot()["observation"]["button_mask"], 3);
+    std::thread::sleep(Duration::from_millis(18));
+    send_frame(&mut gate, 4, &FIRST);
+    assert!(gate.tick().is_none());
+    assert!(!gate.movement.driver.sent.is_empty());
+
+    gate.buttons(&physical_input(2, 3));
+    assert_eq!(gate.snapshot()["state"], "Stopped");
+    gate.movement.driver.restore_ready = true;
+    gate.buttons(&physical_input(0, 4));
+    assert_eq!(gate.tick().unwrap()["state"], "Armed");
+
+    gate.buttons(&physical_input(3, 5));
+    send_frame(&mut gate, 5, &FIRST);
+    send_frame(&mut gate, 6, &FIRST);
+    gate.buttons(&stationary);
+    gate.expire_link_for_test();
+    assert_eq!(gate.tick().unwrap()["state"], "Fault");
+}
+
+#[test]
 fn real_tracking_faults_clear_candidates_and_require_new_arm() {
     for fault in ["target", "network", "frame", "input", "model", "ack", "stop", "release_left", "release_right"] {
         let mut gate = setup_real();
@@ -442,7 +478,10 @@ fn real_tracking_faults_clear_candidates_and_require_new_arm() {
             "target" => send_frame(&mut gate, 4, &[]).unwrap(),
             "network" => gate.buttons(&json!({"connected":false,"monitoring":false})).unwrap(),
             "frame" => gate.worker(&json!({"kind":"stream_state","state":"lost","source":1})).unwrap(),
-            "input" => gate.buttons(&input(3, 1201)).unwrap(),
+            "input" => {
+                gate.expire_link_for_test();
+                gate.buttons(&input(3, 1201)).unwrap()
+            }
             "model" => gate.worker(&json!({"kind":"model","model":1,"error":"fault"})).unwrap(),
             "ack" => gate.live_fault("KMBox 命令应答超时").unwrap(),
             "stop" => gate.stop_manual(),

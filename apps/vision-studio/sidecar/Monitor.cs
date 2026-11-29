@@ -112,7 +112,10 @@ internal static class MonitorHost
                             if (!IPAddress.IsLoopback(endpoint.Address))
                                 throw new ArgumentException("集成测试仅允许本机模拟端口");
 #endif
-                            if (!device.Connect(endpoint, uuid)) throw new InvalidOperationException("KMBox 正忙");
+                            if (!device.Connect(endpoint, uuid))
+                                throw new InvalidOperationException(device.Current.AxisStatus == "recovery_pending"
+                                    ? "请先重连原 KMBox 确认恢复 X/Y，再切换设备"
+                                    : "KMBox 正忙");
                             break;
                         case "monitor":
                             int port;

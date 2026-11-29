@@ -95,6 +95,8 @@ pub(crate) struct RuntimeDriver {
     restored: bool,
     box_busy: bool,
     recovery_unconfirmed: bool,
+    connected_device: String,
+    pending_recovery_device: Option<String>,
     takeover_id: u64,
     outstanding: Option<(MoveContext, Instant)>,
 }
@@ -109,11 +111,24 @@ enum LivePermission {
 }
 
 impl RuntimeDriver {
+    pub fn can_connect(&mut self, device: &str) -> Result<(), String> {
+        if let Some(original) = &self.pending_recovery_device {
+            if original != device {
+                return Err(format!("物理 X/Y 恢复待确认，请先重连原 KMBox（{original}）解除屏蔽后再切换设备"));
+            }
+        }
+        self.connected_device = device.to_string();
+        Ok(())
+    }
+
     pub fn observe_axes(&mut self, status: Option<&str>, busy: bool) {
         self.restored = status == Some("restored");
         self.box_busy = busy;
         match status {
-            Some("restored") => self.recovery_unconfirmed = false,
+            Some("restored") => {
+                self.recovery_unconfirmed = false;
+                self.pending_recovery_device = None;
+            }
             Some("masking" | "masked" | "restoring" | "recovery_pending") => self.recovery_unconfirmed = true,
             _ => {}
         }
@@ -126,7 +141,9 @@ impl RuntimeDriver {
     }
 
     pub fn axes_need_recovery(&self) -> bool {
-        matches!(self.permission, LivePermission::Masking(_) | LivePermission::Active) || self.recovery_unconfirmed
+        matches!(self.permission, LivePermission::Masking(_) | LivePermission::Active)
+            || self.recovery_unconfirmed
+            || self.pending_recovery_device.is_some()
     }
 
     pub fn result(&mut self, id: u64) -> Option<(Option<(u64, u16, u64)>, Duration, f64)> {
@@ -183,6 +200,9 @@ impl KmBoxDriver for RuntimeDriver {
         self.takeover_id += 1;
         self.restored = false;
         self.recovery_unconfirmed = true;
+        if !self.connected_device.is_empty() {
+            self.pending_recovery_device = Some(self.connected_device.clone());
+        }
         self.permission = LivePermission::Masking(Instant::now());
         self.pipe.as_ref().ok_or("KMBox 控制进程未连接")?.message(&serde_json::json!({
             "cmd":"auto_takeover", "id":self.takeover_id, "report":held.report, "report_at_ms":held.at_ms,
@@ -206,6 +226,7 @@ impl KmBoxDriver for RuntimeDriver {
 #[derive(Clone, Copy)]
 struct PendingMove {
     movement: RelativeMove,
+    precise: Option<[f64; 2]>,
     sequence: u64,
     frame_at: u64,
     created: Instant,
@@ -235,17 +256,30 @@ impl<D: KmBoxDriver> Dispatcher<D> {
     pub fn offer(&mut self, frame_at: u64, sequence: u64, [dx, dy]: [i32; 2], now: Instant, held: Option<HeldInput>) {
         let within_limit = |value: i32| value.clamp(-KMBOX_AXIS_LIMIT, KMBOX_AXIS_LIMIT);
         self.pending = (dx != 0 || dy != 0).then_some(PendingMove { frame_at, sequence,
-            movement: RelativeMove { dx: within_limit(dx), dy: within_limit(dy) }, created: now, held, limits: None, target: None,
+            movement: RelativeMove { dx: within_limit(dx), dy: within_limit(dy) }, precise: None,
+            created: now, held, limits: None, target: None,
             expires_at_ms: (now_ms() + COMMAND_TTL.as_millis() as u64).min(frame_at + FRAME_TIMEOUT_MS) });
     }
 
-    pub fn offer_live(&mut self, frame_at: u64, sequence: u64, relative: [i32; 2], now: Instant,
+    pub fn offer_live(&mut self, frame_at: u64, sequence: u64, relative: [f64; 2], now: Instant,
         held: Option<HeldInput>, speed: u16, acceleration: u16, target: (u64, u16)) {
-        self.offer(frame_at, sequence, relative, now, held);
-        if let Some(command) = &mut self.pending {
-            command.limits = Some((speed, acceleration));
-            command.target = Some((target.0, target.1, frame_at));
+        let limit = f64::from(KMBOX_AXIS_LIMIT);
+        let clamped = relative.map(|axis| axis.clamp(-limit, limit));
+        if clamped[0] != 0.0 || clamped[1] != 0.0 {
+            let rounded = clamped.map(|axis| axis.round() as i32);
+            self.pending = Some(PendingMove {
+                frame_at,
+                sequence,
+                movement: RelativeMove { dx: rounded[0], dy: rounded[1] },
+                precise: Some(clamped),
+                created: now,
+                held,
+                limits: Some((speed, acceleration)),
+                target: Some((target.0, target.1, frame_at)),
+                expires_at_ms: (now_ms() + COMMAND_TTL.as_millis() as u64).min(frame_at + FRAME_TIMEOUT_MS),
+            });
         } else {
+            self.pending = None;
             self.live_rate = [0.0; 2];
             self.live_fraction = [0.0; 2];
         }
@@ -303,7 +337,8 @@ impl<D: KmBoxDriver> Dispatcher<D> {
         let interval = DISPATCH_INTERVAL.as_secs_f64();
         let speed = f64::from(speed);
         let acceleration_step = f64::from(acceleration) * interval;
-        let desired = [command.movement.dx, command.movement.dy].map(|axis| f64::from(axis) / interval);
+        let raw = command.precise.unwrap_or([f64::from(command.movement.dx), f64::from(command.movement.dy)]);
+        let desired = raw.map(|axis| axis / interval);
         let magnitude = desired[0].hypot(desired[1]);
         let scale = (speed / magnitude).min(1.0);
         let desired = desired.map(|value| value * scale);
@@ -320,7 +355,7 @@ impl<D: KmBoxDriver> Dispatcher<D> {
         self.live_rate[0] += increase[0] * ramp;
         self.live_rate[1] += increase[1] * ramp;
         let step = self.live_rate.map(|rate| rate * interval);
-        let limit = step[0].hypot(step[1]).min(speed * interval);
+        let limit = step[0].hypot(step[1]).max(1.0).min(speed * interval);
         let biased: [f64; 2] = std::array::from_fn(|axis| step[axis] + self.live_fraction[axis]);
         let distance = |[x, y]: [f64; 2]| (x - biased[0]).powi(2) + (y - biased[1]).powi(2);
         let mut chosen = step.map(f64::trunc);
@@ -417,8 +452,15 @@ impl Smoothing {
 
     pub(crate) fn controlled(&mut self, offset: [f64; 2], velocity: [f64; 2], scale: [f64; 2], radial: f64,
         half_life_ms: f64, max_step: i32, at: u64, settings: &MotionConfig) -> [i32; 2] {
+        let limit = max_step.clamp(1, KMBOX_AXIS_LIMIT);
+        self.controlled_f64(offset, velocity, scale, radial, half_life_ms, max_step, at, settings)
+            .map(|axis| (axis.round() as i32).clamp(-limit, limit))
+    }
+
+    pub(crate) fn controlled_f64(&mut self, offset: [f64; 2], velocity: [f64; 2], scale: [f64; 2], radial: f64,
+        half_life_ms: f64, max_step: i32, at: u64, settings: &MotionConfig) -> [f64; 2] {
         let distance = offset[0].hypot(offset[1]);
-        if distance <= radial { self.reset(); return [0, 0]; }
+        if distance <= radial { self.reset(); return [0.0, 0.0]; }
         let half_life = if settings.adaptive {
             let speed = velocity[0].hypot(velocity[1]);
             half_life_ms * (1.5 / (1.0 + speed * 4.0)).clamp(0.35, 1.5)
@@ -431,10 +473,10 @@ impl Smoothing {
             let lead = velocity[axis] * (derivative + settings.prediction_ms) * signed;
             (offset[axis].abs() + lead).clamp(0.0, offset[axis].abs() * 1.5) * signed * slowdown
         });
-        let mut result = self.relative(command, scale, 0.0, half_life, max_step, at);
+        let mut result = self.relative_f64(command, scale, 0.0, half_life, max_step, at);
         if settings.slow_radius_px > 0.0 || settings.prediction_ms > 0.0 || matches!(settings.algorithm, Algorithm::Pd) {
             for axis in 0..2 {
-                let error_budget = (offset[axis] * scale[axis]).abs().ceil().clamp(0.0, f64::from(max_step)) as i32;
+                let error_budget = (offset[axis] * scale[axis]).abs().min(f64::from(max_step));
                 result[axis] = result[axis].clamp(-error_budget, error_budget);
             }
         }
@@ -444,12 +486,20 @@ impl Smoothing {
     pub fn relative(&mut self, offset: [f64; 2], scale: [f64; 2], dead_zone: f64,
         half_life_ms: f64, max_step: i32, frame_at: u64) -> [i32; 2]
     {
+        let limit = max_step.clamp(1, KMBOX_AXIS_LIMIT);
+        self.relative_f64(offset, scale, dead_zone, half_life_ms, max_step, frame_at)
+            .map(|axis| (axis.round() as i32).clamp(-limit, limit))
+    }
+
+    fn relative_f64(&mut self, offset: [f64; 2], scale: [f64; 2], dead_zone: f64,
+        half_life_ms: f64, max_step: i32, frame_at: u64) -> [f64; 2]
+    {
         if offset[0].hypot(offset[1]) <= dead_zone {
             self.reset();
-            return [0, 0];
+            return [0.0, 0.0];
         }
         let raw = [offset[0] * scale[0], offset[1] * scale[1]];
-        let limit = max_step.clamp(1, KMBOX_AXIS_LIMIT);
+        let limit = f64::from(max_step.clamp(1, KMBOX_AXIS_LIMIT));
         let value = match self.previous {
             Some((last_at, last)) if half_life_ms > 0.0 => {
                 let elapsed = frame_at.saturating_sub(last_at).max(1) as f64;
@@ -465,7 +515,7 @@ impl Smoothing {
             _ => raw,
         };
         self.previous = Some((frame_at, value));
-        value.map(|axis| (axis.round() as i32).clamp(-limit, limit))
+        value.map(|axis| axis.clamp(-limit, limit))
     }
 }
 
@@ -477,7 +527,7 @@ mod controller_tests {
     fn low_speed_diagonal_preserves_both_directions_and_the_step_limit() {
         let mut dispatcher = Dispatcher::new(DryRunDriver);
         let now = Instant::now();
-        let mut command = PendingMove { movement: RelativeMove { dx: -10, dy: 4 }, sequence: 1,
+        let mut command = PendingMove { movement: RelativeMove { dx: -10, dy: 4 }, precise: None, sequence: 1,
             frame_at: 0, created: now, expires_at_ms: 0, held: None, limits: Some((120, 4000)), target: None };
         for horizontal in [-10, 10] {
             command.movement.dx = horizontal;
@@ -488,6 +538,23 @@ mod controller_tests {
         }
         command.movement.dy = 0;
         assert_eq!(dispatcher.limit_live(command).dy, 0);
+    }
+
+    #[test]
+    fn sub_unit_fractional_motion_accumulates_without_overshoot() {
+        let mut dispatcher = Dispatcher::new(DryRunDriver);
+        let now = Instant::now();
+        let mut moves = Vec::new();
+        for seq in 1..=8 {
+            dispatcher.offer_live(now_ms(), seq, [0.27, 0.0], now, None, 120, 4000, (1, 0));
+            let cmd = dispatcher.pending.take().unwrap();
+            moves.push(dispatcher.limit_live(cmd));
+        }
+        let total_dx: i32 = moves.iter().map(|m| m.dx).sum();
+        assert!(moves.iter().all(|m| m.dx >= 0 && m.dx <= 1 && m.dy == 0));
+        assert!(total_dx >= 2 && total_dx <= 3);
+        dispatcher.offer_live(now_ms(), 9, [0.0, 0.0], now, None, 120, 4000, (1, 0));
+        assert_eq!(dispatcher.live_fraction, [0.0, 0.0]);
     }
 
     #[test]

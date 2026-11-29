@@ -244,12 +244,16 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                         take_over(3, held)
                         mask_packet(0x60)
                         takeover_status(3, "acknowledged")
-                        wait(lambda item: item.get("buttons") == -1 and item.get("age_ms", 0) > 1200
-                             and item.get("connected") and item.get("monitoring"))
+                        wait(lambda item: item.get("buttons") == 3 and item.get("age_ms", 0) > 1300
+                             and item.get("connected") and item.get("monitoring") and item.get("xy_status") == "masked")
+                        auto_intent(5, held)
+                        moves.get(timeout=2)
+                        status(5, "acknowledged")
+                        keys(2)
                         mask_packet(0)
                         axes_status("restored")
-                        auto_intent(5, held)
-                        status(5, "rejected")
+                        auto_intent(6, held)
+                        status(6, "rejected")
 
                         held = auto_arm()
                         take_over(4, held)
@@ -259,8 +263,8 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                         send("auto_stop")
                         mask_packet(0)
                         assert not axes_status("recovery_pending")["connected"]
-                        auto_intent(6, held)
-                        status(6, "rejected")
+                        auto_intent(7, held)
+                        status(7, "rejected")
                         drop_mask_ack.clear()
                         send("connect", ip="127.0.0.1", port=fake.getsockname()[1], uuid="1234ABCD")
                         mask_packet(0)
@@ -273,9 +277,9 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                         mask_packet(0x60)
                         takeover_status(5, "acknowledged")
                         drop_move_ack.set()
-                        auto_intent(7, held)
+                        auto_intent(8, held)
                         assert moves.get(timeout=2) == expected
-                        status(7, "fault")
+                        status(8, "fault")
                         mask_packet(0)
                         wait(lambda item: item.get("kind") == "kmbox" and not item["connected"] and not item["busy"])
                     elif controller:
@@ -349,7 +353,7 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
         expected_commands.add(0x23234343)
     if auto_tracking or controller:
         expected_commands.add(0xaede7345)
-        assert commands.count(0xaede7345) == (2 if auto_tracking else 1)
+        assert commands.count(0xaede7345) == (3 if auto_tracking else 1)
     assert set(commands) == expected_commands, commands
     result = {"status": "PASS", "input": "simulated UDP device", "physical_keys": 5,
               "stale_report_locks": True, "move_rejected": True,
@@ -359,7 +363,7 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
         result.update(hold_result)
     else:
         result.update({"arming_stop_and_missing_ack": auto_tracking,
-                       "fresh_reports_after_stale_require_rearm": auto_tracking,
+                       "stationary_hold_while_link_alive": auto_tracking,
                        "terminal_status_duplicate_expiry_and_release": bool(controller) or auto_tracking})
     if auto_tracking:
         result.update({"movement_requires_matching_mask_ack": True, "release_before_mask_ack_restores_axes": True,

@@ -217,6 +217,8 @@ struct Candidate {
     offset: [f64; 2],
     signed_scale: [f64; 2],
     relative: [i32; 2],
+    #[serde(skip)]
+    pub(crate) relative_f64: [f64; 2],
     dimensions: [u32; 2],
     sequence: u64,
     lock_id: u64,
@@ -357,13 +359,16 @@ impl Frame {
             if offset[axis].abs() <= zones[axis] { 0.0 } else { offset[axis] }
         }));
         let radial = if profile.dead_zone_axes.is_some() { 0.0 } else { profile.dead_zone_px };
-        let relative = smoothing.controlled(adjusted, track.velocity, scale, radial,
+        let relative_f64 = smoothing.controlled_f64(adjusted, track.velocity, scale, radial,
             half_life_ms, profile.max_step, self.frame_at, &motion);
+        let limit = profile.max_step.clamp(1, KMBOX_AXIS_LIMIT);
+        let relative = relative_f64.map(|axis| (axis.round() as i32).clamp(-limit, limit));
         let computed_at_ms = now_ms();
         Some(Candidate {
             profile_id: profile.id, class: observation.class, score, bounds: observation.bounds,
             center: observation.center(), anchor, reference,
-            normalized: [anchor[0] / image[0], anchor[1] / image[1]], offset, signed_scale: scale, relative, dimensions,
+            normalized: [anchor[0] / image[0], anchor[1] / image[1]], offset, signed_scale: scale, relative,
+            relative_f64, dimensions,
             sequence: self.sequence, lock_id, track_id: track.id,
             target_velocity_px_s: track.velocity.map(|axis| axis * 1000.0), range_px: radius,
             latency_ms: computed_at_ms.saturating_sub(self.frame_at), computed_at_ms,
@@ -625,8 +630,9 @@ impl<D: KmBoxDriver> AutomationController<D> {
         }
         if self.buttons != 0 { return Err("先松开鼠标按键，再武装真实跟随".into()); }
         let frame = self.frame.as_ref().ok_or("等待推理结果")?;
-        let binding = self.bindings.iter().position(|binding| !binding.profile.toggle && binding.profile.id == profile_id)
-            .ok_or("请选择一个已启用的按住式方案")?;
+        let binding = self.bindings.iter().position(|binding| {
+            !binding.profile.toggle && binding.profile.mask == LIVE_HOTKEY && binding.profile.id == profile_id
+        }).ok_or("请选择一个已启用的左右键按住式方案")?;
         let profile = &self.bindings[binding].profile;
         if profile.enabled_classes.iter().copied().filter(|class| profile.includes(*class)).collect::<HashSet<_>>().len() != 1 {
             return Err(format!("{}：首轮实机测试请选择一个识别类别", profile.name));
@@ -699,9 +705,17 @@ impl<D: KmBoxDriver> AutomationController<D> {
     }
 
     fn allows_report_gap(&self) -> bool {
-        if self.real.is_some() { return self.active.is_none(); }
-        !cfg!(feature = "kmbox-hold-diagnostics") && !self.real_requested() && (self.confirmed_hold() || (recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS)
-            && (self.event_preview() || (self.active.is_none() && self.has_event_preview()))))
+        if cfg!(feature = "kmbox-hold-diagnostics") {
+            return self.real.is_some() && self.active.is_none();
+        }
+        if self.real.is_some() {
+            return self.active.is_none() || recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS);
+        }
+        self.confirmed_hold() || (recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS) && (
+            self.event_preview()
+                || self.active.is_some_and(|index| !self.bindings[index].profile.toggle)
+                || (self.active.is_none() && self.has_event_preview())
+        ))
     }
 
     pub fn confirmation_changed(&mut self) -> Value {
@@ -755,9 +769,15 @@ impl<D: KmBoxDriver> AutomationController<D> {
         }
         self.link_at = self.link_at.max(event["link_at_ms"].as_u64().filter(|at| *at <= now_ms()).unwrap_or(0));
         if buttons.is_none() || age.is_none_or(|age| age > BUTTON_TIMEOUT) {
-            return if self.allows_report_gap() { self.refresh_readiness() }
-                else if self.report_at.is_some() || self.armed() { Some(self.stop_monitor_input("KMBox 物理按键报文已过期")) }
-                else { self.refresh_readiness() };
+            return if self.allows_report_gap()
+                && !(self.real.is_some() && self.active.is_some() && buttons.is_none())
+            {
+                self.refresh_readiness()
+            } else if self.report_at.is_some() || self.armed() {
+                Some(self.stop_monitor_input("KMBox 物理按键报文已过期"))
+            } else {
+                self.refresh_readiness()
+            };
         }
         let expired = self.armed() && self.report_at.is_some_and(|at| at.elapsed() > BUTTON_TIMEOUT) && !self.allows_report_gap();
         let report = event["reports"].as_u64().filter(|count| *count != 0).zip(event["report_at_ms"].as_u64());
@@ -907,7 +927,7 @@ impl<D: KmBoxDriver> AutomationController<D> {
                 let maximum = binding.profile.max_speed.min(LIVE_MAX_SPEED);
                 let speed = if intent.control_phase == Some(MotionPhase::Acquisition) { maximum }
                     else { binding.profile.motion.speed(intent.offset[0].hypot(intent.offset[1]), maximum) };
-                self.movement.offer_live(timestamp, intent.sequence, intent.relative, Instant::now(), held,
+                self.movement.offer_live(timestamp, intent.sequence, intent.relative_f64, Instant::now(), held,
                     speed, binding.profile.acceleration, (intent.lock_id, intent.class));
             } else if !self.event_preview() {
                 self.movement.offer(timestamp, intent.sequence, intent.relative, Instant::now(), held);
@@ -916,13 +936,21 @@ impl<D: KmBoxDriver> AutomationController<D> {
             self.state = AutomationState::Running;
             self.reason = if self.real.is_some() { "真实跟随" } else { "Dry Run" };
         } else {
-            if self.real.is_some() && self.active.is_some() && (previously_locked || self.lock.challenger.is_none()) {
+            if self.real.is_some() && self.active.is_some() && self.movement.driver.axes_taken()
+                && (previously_locked || self.lock.challenger.is_none())
+            {
                 self.stop(AutomationState::Fault, if previously_locked { "锁定目标已丢失，请重新武装" } else { NO_TARGET });
                 return;
             }
             self.reason = if self.real.is_some() && !self.movement.driver.axes_taken() { "等待 KMBox 屏蔽物理 X/Y 应答" }
                 else if self.active.is_none() { "等待物理热键" }
-                else if self.lock.waiting { "锁定目标已离开，等待确认新目标" }
+                else if self.lock.waiting {
+                    if self.lock.incumbent.is_some() || self.lock.missing || previously_locked {
+                        "锁定目标已离开，等待确认新目标"
+                    } else {
+                        "正在连续确认初始目标"
+                    }
+                }
                 else { NO_TARGET };
             self.clear_candidate();
             self.state = AutomationState::Armed;
@@ -1014,7 +1042,8 @@ impl<D: KmBoxDriver> AutomationController<D> {
                "queue_ms":self.movement.last_queue_ms,
                "last_stop":self.last_stop,
                "observation":{"at_ms":at, "button_age_ms":button_age,
-                   "button_mask":button_age.filter(|age| *age <= BUTTON_TIMEOUT.as_millis() as u64).map(|_| self.buttons),
+                   "button_mask":button_age.filter(|age| *age <= BUTTON_TIMEOUT.as_millis() as u64
+                       || (self.active.is_some() && self.allows_report_gap())).map(|_| self.buttons),
                    "button_report":self.physical_report.map(|(count, _)| count),
                    "video_age_ms":self.video_at.and_then(|time| at.checked_sub(time)),
                    "inference_age_ms":self.frame.as_ref().and_then(|frame| at.checked_sub(frame.frame_at))},
@@ -1044,6 +1073,16 @@ impl<D: KmBoxDriver> AutomationController<D> {
     }
 
     pub(crate) fn source_revision(&self) -> u32 { self.source }
+
+    #[cfg(test)]
+    pub(crate) fn expire_link_for_test(&mut self) {
+        self.link_at = now_ms().saturating_sub(LINK_CONFIRMATION_TIMEOUT_MS + 50);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_report_for_test(&mut self) {
+        self.report_at = Instant::now().checked_sub(BUTTON_TIMEOUT + Duration::from_millis(300));
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {

@@ -88,7 +88,8 @@ const rangeDiagram = computed(() => {
   const [width, height] = item?.dimensions ?? [stream.value?.width ?? 0, stream.value?.height ?? 0]
   if (!width || !height) return null
   const [x, y] = item?.reference ?? [width * profile.value.referenceX / 100, height * profile.value.referenceY / 100]
-  const radius = item?.range_px ?? Math.min(width, height) * (profile.value.dynamicRange ?? profile.value.rangePercent) / 200
+  const configuredRadius = Math.min(width, height) * (profile.value.dynamicRange ?? profile.value.rangePercent) / 200
+  const radius = item?.range_px ?? (controlMode.value === 'real' ? Math.min(configuredRadius, 64) : configuredRadius)
   return {
     aspectRatio: `${width} / ${height}`,
     ring: { left: `${x / width * 100}%`, top: `${y / height * 100}%`,
@@ -136,6 +137,8 @@ const realStartBlocked = computed(() => {
   const item = profile.value
   if (!item.enabled || item.mask === 0 || item.mode !== 'hold')
     return '请在热键管理中选择一个已启用的「按住执行」方案。'
+  if (item.mask !== 3)
+    return '当前实机测试仅支持「左键 + 右键」组合方案，请在热键管理中选择或设置左右键。'
   const allowed = enabledClasses.value.filter((id) =>
     item.scope === 'all' || (item.scope === 'single' ? id === item.single : item.classes.includes(id)))
   if (new Set(allowed).size !== 1) return '首轮测试需要在目标识别中为当前方案选择一个类别。'
@@ -532,7 +535,7 @@ function exportConfiguration() {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = 'ndi-vision-v17-configuration.json'
+  link.download = 'ndi-vision-v18-configuration.json'
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1500)
   configStatus.value = '已请求保存配置文件'

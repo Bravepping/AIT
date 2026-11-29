@@ -23,7 +23,7 @@ if (!Array.isArray(profiles.value) || !profiles.value.length) profiles.value = [
 profiles.value = profiles.value.map(migrateProfile)
 const selection = ref(saved('vision-v17-selection', profiles.value[0]!.id))
 const profile = computed(() => profiles.value.find((entry) => entry.id === selection.value) ?? profiles.value[0]!)
-const profileKeys = computed(() => pointerKeys.filter((_, index) => profile.value.mask & (1 << index)).join(' + '))
+const profileKeys = (mask: number) => pointerKeys.filter((_, index) => mask & (1 << index)).join(' + ')
 const enabledClasses = ref(saved('vision-v11-enabled-classes', [...classIds]))
 const preferencesKey = 'vision-v13-settings'
 const preferences = saved<Preferences>(preferencesKey, {
@@ -133,9 +133,13 @@ let pendingRealStart: AbortController | null = null
 let profileSync: Promise<boolean> = Promise.resolve(true)
 
 const ready = computed(() => workerState.value === 'ready')
-const crosshairProfile = computed(() =>
-  profiles.value.find(entry => entry.id === dryRun.value.crosshair_profile_id) ?? profile.value,
-)
+const crosshairProfile = computed<Profile>((previous) => {
+  const active = profiles.value.find(entry => entry.id === dryRun.value.crosshair_profile_id)
+  if (active) return active
+  // Keep the last ROI warm during real standby until a hotkey chooses its own profile.
+  if (dryRun.value.mode === 'real' && previous && dryRun.value.real_armed_profiles?.includes(previous.id)) return previous
+  return profile.value
+})
 const crosshairStatus = computed(() => {
   if (!crosshair.value.enabled) return '未启用'
   const gateEnabled = crosshairProfile.value.useCrosshairCheck
@@ -171,28 +175,48 @@ const xyStatus = computed(() => {
     default: return xyRecoveryPending.value ? '物理 X/Y 恢复待确认 · 请重连原 KMBox' : ''
   }
 })
+const realStandbyProfiles = computed(() => profiles.value.filter(entry => entry.enabled && entry.mode === 'hold'))
+const enabledToggleProfiles = computed(() => profiles.value.filter(entry => entry.enabled && entry.mode === 'toggle'))
+const armedProfiles = computed(() => realStandbyProfiles.value.filter(entry => dryRun.value.real_armed_profiles?.includes(entry.id)))
 const realStartBlocked = computed(() => {
-  const item = profile.value
-  if (!item.enabled || item.mask === 0 || item.mode !== 'hold')
-    return '请在热键管理中选择一个已启用的「按住执行」方案。'
-  const allowed = enabledClasses.value.filter((id) =>
-    item.scope === 'all' || (item.scope === 'single' ? id === item.single : item.classes.includes(id)))
-  if (allowed.length === 0) return '请在目标识别中至少为当前方案选择一个类别。'
+  if (!realStandbyProfiles.value.length) return '请在热键管理中至少启用一个「按住执行」方案。'
+  for (const entry of realStandbyProfiles.value) {
+    if (!entry.mask) return `${entry.name}：请为待命方案设置热键。`
+    const hasClass = enabledClasses.value.some(id =>
+      entry.scope === 'all' || (entry.scope === 'single' ? id === entry.single : entry.classes.includes(id)))
+    if (!hasClass) return `${entry.name}：请在目标识别中至少选择一个类别。`
+  }
+  const uncalibrated = uncalibratedStandbyProfiles.value[0]
+  if (uncalibrated) return `${uncalibrated.name}：请校准当前 NDI 源、KMBox 和裁剪尺寸。`
   if (kmBox.value?.xy_status === 'restoring') return '请等待 KMBox 确认解除物理 X/Y 屏蔽。'
   return ''
 })
 const selectedSource = computed(() =>
   sourceOptions.value.find((source) => source.key === sourceSelection.value),
 )
-const reusableCalibration = computed(() => {
+function hasCurrentCalibration(entry: Profile) {
+  const measurement = entry.calibration
   const video = stream.value
-  if (streamState.value !== 'live' || !video?.width || !video.height || !preferredSource.value) return undefined
   const device = boxUuid.value.replace(/[:\-]/g, '').trim().toUpperCase()
-  if (!/^[0-9A-F]{8}$/.test(device)) return undefined
-  const matches = (measurement: Profile['calibration']) => measurement?.source === preferredSource.value &&
-    measurement.device === device && !!measurement.desktop && measurement.crop?.[0] === video.width && measurement.crop?.[1] === video.height
-  if (matches(profile.value.calibration)) return undefined
-  return profiles.value.find((entry) => entry.id !== profile.value.id && matches(entry.calibration))?.calibration
+  if (!measurement?.source || !measurement.device || !measurement.desktop || !measurement.crop) return false
+  if (preferredSource.value && measurement.source !== preferredSource.value) return false
+  if (device && measurement.device !== device) return false
+  const [width, height] = measurement.crop
+  if (width <= 0 || height <= 0 || width > measurement.desktop[0] || height > measurement.desktop[1]) return false
+  if (streamState.value === 'live' && video?.width && video.height && (width !== video.width || height !== video.height)) return false
+  const matchesAxis = (observed: number, gain: number, invert: boolean) =>
+    Number.isFinite(observed) && (observed < 0) === invert && Math.abs(10 / Math.abs(observed) - gain) < 0.000001
+  return matchesAxis(measurement.observedX, entry.gainX, entry.invertX) &&
+    matchesAxis(measurement.observedY, entry.gainY, entry.invertY)
+}
+const currentCalibrationSite = computed(() => streamState.value === 'live' && !!stream.value?.width &&
+  !!stream.value.height && !!preferredSource.value && /^[0-9A-F]{8}$/.test(boxUuid.value.replace(/[:\-]/g, '').trim().toUpperCase()))
+const uncalibratedStandbyProfiles = computed(() => realStandbyProfiles.value.filter(entry => !hasCurrentCalibration(entry)))
+const standbyCalibrationSource = computed(() => currentCalibrationSite.value && uncalibratedStandbyProfiles.value.length
+  ? realStandbyProfiles.value.find(hasCurrentCalibration) : undefined)
+const reusableCalibration = computed(() => {
+  if (!currentCalibrationSite.value || hasCurrentCalibration(profile.value)) return undefined
+  return profiles.value.find(entry => entry.id !== profile.value.id && hasCurrentCalibration(entry))?.calibration
 })
 const resolution = computed(() =>
   stream.value?.width && stream.value?.height
@@ -583,6 +607,18 @@ function reuseCalibration() {
   void applyCalibration()
 }
 
+function reuseStandbyCalibration() {
+  const source = standbyCalibrationSource.value
+  if (!source?.calibration || dryRun.value.mode === 'real' || realArming.value) return
+  const pending = new Set(uncalibratedStandbyProfiles.value.map(entry => entry.id))
+  const { calibration, gainX, gainY, invertX, invertY } = source
+  profiles.value = profiles.value.map(entry => pending.has(entry.id)
+    ? { ...entry, calibration, gainX, gainY, invertX, invertY } : entry)
+  calibrationFailed.value = false
+  calibrationStatus.value = `已将 ${source.name} 的校准应用到 ${pending.size} 个待命方案。`
+  addLog(calibrationStatus.value)
+}
+
 function profilePayload(entries: Profile[], classes: number[]) {
   return entries.filter((entry) => entry.enabled).map((entry) => ({
     id: entry.id, name: entry.name, mask: entry.mask, toggle: entry.mode === 'toggle',
@@ -726,7 +762,7 @@ async function armReal() {
   realArming.value = true
   const revision = ++controlsRevision
   const request = new AbortController()
-  const profileId = profile.value.id
+  const unionMask = realStandbyProfiles.value.reduce((mask, entry) => mask | entry.mask, 0)
   pendingRealStart = request
   dryError.value = ''
   try {
@@ -741,19 +777,19 @@ async function armReal() {
     const lostConnection = () => !workReady.value && '设备连接已中断，请重新开始。'
     await waitForStartup(() => lostConnection() || !!inference.value?.runs,
       10000, '没有收到推理结果，请检查 NDI 画面和模型。', request.signal)
-    const mask = profile.value.mask
+    if (realStartBlocked.value) throw new Error(realStartBlocked.value)
     const freshRelease = () => {
       const current = kmBox.value
-      if (!current?.report_at_ms || !current.reports || current.buttons < 0 || (current.buttons & mask) !== 0 || current.age_ms < 0) return false
+      if (!current?.report_at_ms || !current.reports || current.buttons < 0 || (current.buttons & unionMask) !== 0 || current.age_ms < 0) return false
       const elapsed = Date.now() - current.report_at_ms
       return elapsed >= 0 && elapsed <= 1200 && current.age_ms <= 1200
     }
     waitingForRelease.value = !freshRelease()
     await waitForStartup(() => lostConnection() || freshRelease(),
-      10000, '没有收到新鲜的松键报文。请松开按键，可轻动设备 A 的鼠标，再点开始。', request.signal)
+      10000, '没有收到新鲜的松键报文。请松开全部待命热键，可轻动设备 A 的鼠标，再点开始。', request.signal)
     waitingForRelease.value = false
     if (!request.signal.aborted && revision === controlsRevision) {
-      await invoke('arm_real_tracking', { profileId })
+      await invoke('arm_real_tracking')
     }
   } catch (error) {
     if (!request.signal.aborted) {
@@ -1014,7 +1050,6 @@ watch([profiles, enabledClasses], () => {
 }, { deep: true })
 
 watch(selection, (id) => {
-  pendingRealStart?.abort()
   localStorage.setItem('vision-v17-selection', JSON.stringify(id))
 })
 watch(page, (current) => {
@@ -1077,10 +1112,12 @@ onUnmounted(() => { pendingRealStart?.abort() })
             <div>
               <h2>{{ startingWork ? '正在启动' : workReady ? '视频、推理和盒子监控已就绪' : '开始工作' }}</h2>
               <p>{{ workReady ? (holdDiagnostics ? '可启用只读测试，查看位移候选。' : '可以开始真实跟随或查看位移候选。') : '使用已保存的设置，接收 NDI、加载模型并开启盒子监控。' }}</p>
+              <p v-if="!holdDiagnostics && dryRun.mode !== 'real' && realStartBlocked" class="status" role="status">{{ realStartBlocked }}</p>
+              <p v-if="!holdDiagnostics && enabledToggleProfiles.length" class="status">按键切换方案仅用于只读测试，不参与真实跟随待命。</p>
             </div>
             <div class="button-group">
               <button v-if="!holdDiagnostics" class="button primary" type="button"
-                :disabled="!ready || startingWork || realArming || configBusy || dryRun.mode === 'real'" @click="startRealFromOverview">开始真实跟随</button>
+                :disabled="!ready || startingWork || realArming || configBusy || !!realStartBlocked || dryRun.mode === 'real'" @click="startRealFromOverview">开始真实跟随</button>
               <button class="button" type="button" :disabled="!ready || startingWork || workReady || configBusy" @click="startWork">
                 {{ startingWork ? '正在启动…' : workReady ? '推理和监控已启动' : '仅启动推理和监控' }}
               </button>
@@ -1144,6 +1181,13 @@ onUnmounted(() => { pendingRealStart?.abort() })
             <p class="status" :class="{ fault: dryRun.state === 'Fault' }">{{ stateNames[dryRun.state] }} · {{ dryRun.reason }}</p>
             <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
             <p class="status">准星 · {{ crosshairStatus }}</p>
+            <ul v-if="armedProfiles.length" class="standby-list" aria-label="真实跟随待命方案">
+              <li v-for="entry in armedProfiles" :key="entry.id" class="key-chip" :class="{ down: dryRun.profile_id === entry.id }"
+                :aria-current="dryRun.profile_id === entry.id ? 'true' : undefined">
+                <strong>{{ entry.name }}</strong> · {{ profileKeys(entry.mask) }} · {{ entry.maskAxes ? '屏蔽 X/Y' : '保留 X/Y' }}
+                · {{ crosshair.enabled && entry.useCrosshairCheck ? '准星门控开启' : '准星门控关闭' }}
+              </li>
+            </ul>
             <div class="readout">{{ candidate ? candidate.relative.join(' , ') : '—' }}</div>
             <p class="status">{{ dryRun.profile_name || '等待启用方案的热键' }} · {{ dryRun.mode === 'real' ? '计算位移' : '只读候选位移' }} dx / dy</p>
             <p v-if="dryRun.hold_confirmed" class="status">设备 A 持键确认有效</p>
@@ -1454,10 +1498,19 @@ onUnmounted(() => { pendingRealStart?.abort() })
           </label>
           <p v-if="controlMode === 'dry_run'" class="status">此模式只计算候选位移。</p>
           <div v-if="controlMode === 'real'" class="real-start-panel">
-            <h3>当前方案 · {{ profile.name }}</h3>
-            <p class="status">按住 {{ profileKeys || '所选热键' }} 触发，松开即停止 · {{ profile.maskAxes ? '屏蔽物理 X/Y' : '保留物理 X/Y 手移叠加' }}。</p>
-            <p v-if="realStartBlocked" id="real-start-blocked" class="status fault">{{ realStartBlocked }}</p>
-            <p v-else-if="waitingForRelease" class="status" role="status">正在等新鲜的松键报文。请松开当前方案的触发按键，必要时轻动一下鼠标。</p>
+            <h3>{{ dryRun.mode === 'real' ? '已启用的待命方案' : '将启用的待命方案' }}</h3>
+            <ul v-if="realStandbyProfiles.length" class="standby-list" aria-label="真实跟随待命方案">
+              <li v-for="entry in dryRun.mode === 'real' ? armedProfiles : realStandbyProfiles" :key="entry.id"
+                class="key-chip" :class="{ down: dryRun.profile_id === entry.id }"
+                :aria-current="dryRun.profile_id === entry.id ? 'true' : undefined">
+                <strong>{{ entry.name }}</strong> · {{ profileKeys(entry.mask) || '未设置热键' }}
+                · {{ entry.maskAxes ? '屏蔽 X/Y' : '保留 X/Y' }}
+                · {{ crosshair.enabled && entry.useCrosshairCheck ? '准星门控开启' : '准星门控关闭' }}
+              </li>
+            </ul>
+            <p v-if="enabledToggleProfiles.length" class="status">按键切换方案仅用于只读测试，不参与真实跟随待命。</p>
+            <p v-if="realStartBlocked && dryRun.mode !== 'real'" id="real-start-blocked" class="status fault">{{ realStartBlocked }}</p>
+            <p v-else-if="waitingForRelease" class="status" role="status">请松开全部待命热键。必要时轻动设备 A 的鼠标以刷新按键报文。</p>
             <p v-else class="status" role="status">{{ dryRun.mode === 'real' ? dryRun.reason : '开始后，看到等待热键的提示再按下。' }}</p>
             <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
             <p v-if="reusableCalibration && dryRun.mode !== 'real'" class="status">若设备 A 的桌面仍为 {{ reusableCalibration.desktop?.join(' × ') }}，可直接使用之前的校准。</p>
@@ -1468,7 +1521,9 @@ onUnmounted(() => { pendingRealStart?.abort() })
               </button>
               <button v-if="realArming" class="button" type="button" @click="setDryRun(false)">取消启动</button>
               <button v-if="reusableCalibration && !realArming && dryRun.mode !== 'real'" class="button" type="button" @click="reuseCalibration">沿用已保存的校准</button>
-              <button v-if="!realArming && dryRun.mode !== 'real'" class="button" type="button" @click="page = '热键管理'">选择方案</button>
+              <button v-if="standbyCalibrationSource && !realArming && dryRun.mode !== 'real'" class="button" type="button"
+                @click="reuseStandbyCalibration">一键将当前校准应用到全部待命方案</button>
+              <button v-if="!realArming && dryRun.mode !== 'real'" class="button" type="button" @click="page = '热键管理'">管理待命方案</button>
             </div>
           </div>
           <details class="advanced-motion">
@@ -1507,7 +1562,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
           <p class="status">在「目标识别」中按设备 A 的原始 NDI 帧设置准星。居中时 X、Y 都填 50%。</p>
           </details>
           <div class="button-group">
-            <button v-if="controlMode === 'dry_run' && !holdDiagnostics" class="button primary" :disabled="!ready || startingWork || configBusy" @click="startRealFromOverview">开始真实跟随</button>
+            <button v-if="controlMode === 'dry_run' && !holdDiagnostics" class="button primary" :disabled="!ready || startingWork || configBusy || !!realStartBlocked" @click="startRealFromOverview">开始真实跟随</button>
             <button v-if="controlMode === 'dry_run'" class="button" :disabled="!ready || dryRun.armed || dryRun.mode === 'real'" @click="setDryRun(true)">只计算位移</button>
             <button class="button" :disabled="!dryRun.armed && dryRun.mode !== 'real'" @click="setDryRun(false)">停止</button>
           </div>

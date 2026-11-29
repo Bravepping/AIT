@@ -502,10 +502,10 @@ fn arm_gate(state: State<DryRunState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn arm_real_tracking(state: State<DryRunState>, profile_id: u32) -> Result<(), String> {
+fn arm_real_tracking(state: State<DryRunState>) -> Result<(), String> {
     if cfg!(feature = "kmbox-hold-diagnostics") { return Err("KMBox 长按专项包的真实自动发送已锁定".into()); }
     let mut gate = state.gate.lock().map_err(|error| error.to_string())?;
-    state.event(gate.arm_real(profile_id)?);
+    state.event(gate.arm_real()?);
     Ok(())
 }
 

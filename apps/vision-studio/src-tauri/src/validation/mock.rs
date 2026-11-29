@@ -7,6 +7,7 @@ struct MockKmBox {
     sent: Vec<RelativeMove>,
     disconnected: bool,
     live: bool,
+    entries: Vec<(u8, bool)>,
     mask: u8,
     mask_axes: bool,
     takeover_requested: bool,
@@ -22,16 +23,18 @@ impl KmBoxDriver for MockKmBox {
         Ok(())
     }
 
-    fn start_live(&mut self, mask: u8, mask_axes: bool) -> Result<(), &'static str> {
+    fn start_live_many(&mut self, entries: &[(u8, bool)]) -> Result<(), &'static str> {
         if self.disconnected { return Err("Mock KMBox 未连接"); }
         self.live = true;
-        self.mask = mask;
-        self.mask_axes = mask_axes;
+        self.entries = entries.to_vec();
         Ok(())
     }
 
     fn take_over(&mut self, held: HeldInput) -> Result<(), &'static str> {
-        assert_eq!(held.mask, self.mask);
+        if !self.live || self.takeover_requested { return Err("Mock KMBox 未武装"); }
+        self.mask_axes = self.entries.iter().find_map(|&(mask, axes)| (mask == held.mask).then_some(axes))
+            .ok_or("Mock KMBox 未武装该热键")?;
+        self.mask = held.mask;
         self.takeover_requested = true;
         Ok(())
     }
@@ -42,6 +45,9 @@ impl KmBoxDriver for MockKmBox {
 
     fn stop_live(&mut self) {
         self.live = false;
+        self.entries.clear();
+        self.mask = 0;
+        self.mask_axes = false;
         self.takeover_requested = false;
     }
 }
@@ -285,15 +291,28 @@ fn real_gate(mask: u8, classes: Value) -> AutomationController<MockKmBox> {
 #[cfg(test)]
 fn real_gate_with(mask: u8, classes: Value, max_speed: u16, mask_axes: bool, switch_confirm: u8,
     use_crosshair_check: bool) -> AutomationController<MockKmBox> {
+    let mut profile = real_profile(1, "单方案", mask, max_speed, mask_axes);
+    profile["classes"] = classes;
+    profile["switch_confirm_frames"] = json!(switch_confirm);
+    profile["use_crosshair_check"] = json!(use_crosshair_check);
+    real_gate_for(vec![profile])
+}
+
+#[cfg(test)]
+fn real_profile(id: u32, name: &str, mask: u8, speed: u16, mask_axes: bool) -> Value {
+    json!({"id":id,"name":name,"mask":mask,"enabled_classes":[1,2],"event_preview":true,
+        "max_speed":speed,"acceleration":4000,"mask_axes":mask_axes,"switch_confirm_frames":1,
+        "range_percent":100.0,
+        "calibration_site":{"source":"test-source","device":"1234ABCD","desktop":[2560,1440],"crop":[640,640],"observed":[10,10]}})
+}
+
+#[cfg(test)]
+fn real_gate_for(profiles: Vec<Value>) -> AutomationController<MockKmBox> {
     let mut gate = setup(MockKmBox::default()).unwrap();
     gate.request_device("1234ABCD");
     gate.request_named_stream(1, "test-source".into());
     gate.worker(&json!({"kind":"stream_state","state":"live","source":1,"frame_at":now_ms()}));
-    let profile = json!({"mask":mask,"enabled_classes":[1,2],"classes":classes,"event_preview":true,
-        "max_speed":max_speed,"acceleration":4000,"mask_axes":mask_axes,"switch_confirm_frames":switch_confirm,
-        "range_percent":100.0,"use_crosshair_check":use_crosshair_check,
-        "calibration_site":{"source":"test-source","device":"1234ABCD","desktop":[2560,1440],"crop":[640,640],"observed":[10,10]}});
-    gate.configure(vec![serde_json::from_value(profile).unwrap()]).unwrap();
+    gate.configure(profiles.into_iter().map(|profile| serde_json::from_value(profile).unwrap()).collect()).unwrap();
     gate
 }
 
@@ -301,27 +320,147 @@ fn real_gate_with(mask: u8, classes: Value, max_speed: u16, mask_axes: bool, swi
 fn setup_real() -> AutomationController<MockKmBox> {
     let mut gate = real_gate(3, json!([1]));
     send_frame(&mut gate, 1, &FIRST);
-    assert!(gate.arm_real(1).is_err());
+    assert!(gate.arm_real().is_err());
     gate.buttons(&physical_input(0, 1));
-    assert_eq!(gate.arm_real(1).unwrap()["mode"], "real");
+    assert_eq!(gate.arm_real().unwrap()["mode"], "real");
     assert!(gate.movement.driver.live);
     gate
 }
 
 #[test]
 fn real_tracking_requires_valid_profile_and_allows_custom_hotkeys_and_classes() {
-    for (id, mask, classes) in [(2, 3, json!([1])), (1, 3, json!([]))] {
-        let mut gate = real_gate(mask, classes);
-        send_frame(&mut gate, 1, &FIRST);
-        gate.buttons(&physical_input(0, 1));
-        assert!(gate.arm_real(id).is_err());
-    }
+    let mut no_classes = real_gate(3, json!([]));
+    send_frame(&mut no_classes, 1, &FIRST);
+    no_classes.buttons(&physical_input(0, 1));
+    assert!(no_classes.arm_real().unwrap_err().contains("识别类别"));
     let mut custom = real_gate_with(2, json!([1, 2]), 480, false, 1, false);
     send_frame(&mut custom, 1, &FIRST);
     custom.buttons(&physical_input(0, 1));
-    assert_eq!(custom.arm_real(1).unwrap()["mode"], "real");
+    assert_eq!(custom.arm_real().unwrap()["mode"], "real");
+    assert_eq!(custom.movement.driver.entries, vec![(2, false)]);
+    custom.buttons(&physical_input(2, 2));
     assert_eq!(custom.movement.driver.mask, 2);
     assert!(!custom.movement.driver.mask_axes);
+}
+
+#[test]
+fn real_standby_switches_profiles_without_interrupting_an_active_hold() {
+    let mut right = real_profile(1, "右键方案", 2, 120, true);
+    right["reference_x"] = json!(37.5);
+    right["use_crosshair_check"] = json!(true);
+    let mut side = real_profile(2, "侧键方案", 8, 480, false);
+    side["reference_x"] = json!(65.0);
+    let mut gate = real_gate_for(vec![right, side]);
+    gate.configure_crosshair(&mut crosshair_config(true, 0, "dynamic"));
+    send_frame(&mut gate, 1, &FIRST);
+    gate.buttons(&physical_input(1, 1)); // Left is unrelated to either standby profile.
+    let armed = gate.arm_real().unwrap();
+    assert_eq!(armed["real_armed_profiles"], json!([1, 2]));
+    assert!(armed["crosshair_profile_id"].is_null());
+    assert_eq!(gate.movement.driver.entries, vec![(2, true), (8, false)]);
+
+    let right = gate.buttons(&physical_input(3, 2)).unwrap();
+    assert_eq!(right["profile_id"], 1);
+    assert_eq!(right["crosshair_profile_id"], 1);
+    assert!(right["candidate"].is_null());
+    assert!(gate.movement.driver.mask_axes);
+    assert_eq!(gate.movement.driver.mask, 2);
+    send_frame(&mut gate, 2, &FIRST);
+    assert_eq!(gate.snapshot()["crosshair_paused"], true);
+    let mut config = crosshair_config(true, 0, "dynamic");
+    let (revision, _) = gate.configure_crosshair(&mut config);
+    assert_eq!(json!(config)["center_pct"], json!([37.5, 50.0]));
+    for sequence in 3..=6 {
+        crosshair_frame(&mut gate, sequence, revision, true, Some([244.0, 320.0]));
+        gate.tick();
+        std::thread::sleep(Duration::from_millis(18));
+    }
+    let count = gate.movement.driver.sent.len();
+    assert!(count > 0);
+    assert!(gate.movement.driver.sent.iter().all(|movement|
+        f64::from(movement.dx).hypot(f64::from(movement.dy)) <= 2.04));
+    assert_eq!(gate.snapshot()["candidate"]["reference"], json!([244.0, 320.0]));
+
+    assert!(gate.buttons(&physical_input(2, 3)).is_none());
+    assert!(gate.buttons(&physical_input(11, 4)).is_none()); // Left and another standby key cannot preempt right.
+    assert!(gate.buttons(&physical_input(3, 5)).is_none());
+    assert_eq!(gate.snapshot()["state"], "Running");
+    assert_eq!(gate.movement.driver.mask, 2);
+    let released = gate.buttons(&physical_input(1, 6)).unwrap();
+    assert_eq!(released["state"], "Stopped");
+    assert_eq!(released["real_armed_profiles"], json!([1, 2]));
+    assert!(released["crosshair_profile_id"].is_null());
+    assert!(gate.tick().is_none());
+    gate.movement.driver.restore_ready = true;
+    assert_eq!(gate.tick().unwrap()["state"], "Armed");
+
+    let side = gate.buttons(&physical_input(9, 7)).unwrap();
+    assert_eq!(side["profile_id"], 2);
+    assert_eq!(side["crosshair_profile_id"], 2);
+    assert!(!gate.movement.driver.mask_axes);
+    assert_eq!(gate.movement.driver.mask, 8);
+    let far = [[490., 300., 530., 340., 0.9, 1.]];
+    for sequence in 7..=11 {
+        send_frame(&mut gate, sequence, &far);
+        gate.tick();
+        std::thread::sleep(Duration::from_millis(18));
+    }
+    assert_eq!(gate.snapshot()["candidate"]["reference"], json!([416.0, 320.0]));
+    assert_eq!(gate.snapshot()["crosshair_paused"], false);
+    assert!(gate.movement.driver.sent[count..].iter().any(|movement| movement.dx > 2));
+    gate.buttons(&physical_input(1, 8));
+    assert_eq!(gate.tick().unwrap()["state"], "Armed");
+}
+
+#[test]
+fn real_standby_prioritizes_chords_and_waits_for_the_entire_group_to_release() {
+    let mut gate = real_gate_for(vec![
+        real_profile(1, "右键", 2, 120, true),
+        real_profile(2, "组合键", 3, 120, true),
+        real_profile(3, "侧键", 8, 120, false),
+    ]);
+    send_frame(&mut gate, 1, &FIRST);
+    gate.buttons(&physical_input(0, 1));
+    assert!(gate.arm_real().is_ok());
+    assert_eq!(gate.buttons(&physical_input(3, 2)).unwrap()["profile_id"], 2);
+    let stopped = gate.buttons(&physical_input(2, 3)).unwrap();
+    assert_eq!(stopped["state"], "Stopped");
+    assert!(!gate.movement.driver.takeover_requested);
+    gate.movement.driver.restore_ready = true;
+    assert_eq!(gate.tick().unwrap()["state"], "Stopped");
+    send_frame(&mut gate, 2, &FIRST);
+    assert!(gate.tick().is_none());
+    assert!(!gate.movement.driver.live);
+    gate.buttons(&physical_input(0, 4));
+    let armed = gate.tick().unwrap();
+    assert_eq!(armed["state"], "Armed");
+    assert_eq!(armed["real_armed_profiles"], json!([1, 2, 3]));
+    assert_eq!(gate.buttons(&physical_input(10, 5)).unwrap()["profile_id"], 1); // Equal width: list order wins.
+}
+
+#[test]
+fn real_standby_validates_each_hold_and_excludes_toggle_profiles() {
+    for (field, value, problem) in [
+        ("calibration_site", Value::Null, "校准"),
+        ("classes", json!([]), "识别类别"),
+    ] {
+        let ready = real_profile(1, "右键", 2, 120, true);
+        let mut invalid = real_profile(2, "缺项侧键", 8, 480, false);
+        invalid[field] = value;
+        let mut gate = real_gate_for(vec![ready.clone(), invalid.clone()]);
+        send_frame(&mut gate, 1, &FIRST);
+        gate.buttons(&physical_input(0, 1));
+        let error = gate.arm_real().unwrap_err();
+        assert!(error.contains("缺项侧键") && error.contains(problem), "{error}");
+        assert!(gate.movement.driver.entries.is_empty());
+
+        invalid["toggle"] = json!(true);
+        let mut gate = real_gate_for(vec![ready, invalid]);
+        send_frame(&mut gate, 1, &FIRST);
+        gate.buttons(&physical_input(8, 1));
+        assert_eq!(gate.arm_real().unwrap()["real_armed_profiles"], json!([1]));
+        assert_eq!(gate.movement.driver.entries, vec![(2, true)]);
+    }
 }
 
 #[test]
@@ -397,6 +536,7 @@ fn clean_release_waits_for_restore_ack_and_all_buttons_up_before_rearming() {
     assert!(gate.tick().is_none());
     gate.buttons(&physical_input(3, 4));
     gate.movement.driver.restore_ready = true;
+    assert_eq!(gate.tick().unwrap()["state"], "Stopped");
     assert!(gate.tick().is_none());
     gate.buttons(&physical_input(0, 5));
     assert_eq!(gate.tick().unwrap()["state"], "Armed");
@@ -439,9 +579,9 @@ fn stale_326ms_frame_clears_real_queue_and_cannot_rearm() {
     send_frame(&mut gate, 5, &FIRST);
     gate.tick();
     assert!(gate.movement.driver.sent.is_empty() && !gate.movement.driver.live);
-    assert!(gate.arm_real(1).is_err());
+    assert!(gate.arm_real().is_err());
     gate.buttons(&physical_input(0, 4));
-    assert!(gate.arm_real(1).is_ok());
+    assert!(gate.arm_real().is_ok());
 }
 
 #[test]
@@ -481,7 +621,7 @@ fn real_tracking_stands_by_without_target_and_resumes_across_losses_and_uncapped
     let mut gate = real_gate_with(8, json!([1, 2]), 480, false, 1, false);
     send_frame(&mut gate, 1, &FIRST);
     gate.buttons(&physical_input(0, 1));
-    assert_eq!(gate.arm_real(1).unwrap()["mode"], "real");
+    assert_eq!(gate.arm_real().unwrap()["mode"], "real");
     gate.buttons(&physical_input(8, 2));
     assert!(gate.movement.driver.takeover_requested);
     let standby = send_frame(&mut gate, 2, &[]).unwrap();
@@ -535,9 +675,10 @@ fn start_crosshair_gate(use_check: bool, enabled: bool, grace: u8, mode: &str)
     let (revision, _) = gate.configure_crosshair(&mut crosshair_config(enabled, grace, mode));
     send_frame(&mut gate, 1, &FIRST);
     gate.buttons(&physical_input(0, 1));
-    let armed = gate.arm_real(1).unwrap();
+    let armed = gate.arm_real().unwrap();
     assert!(armed["profile_id"].is_null());
-    assert_eq!(armed["crosshair_profile_id"], 1);
+    assert!(armed["crosshair_profile_id"].is_null());
+    assert_eq!(armed["real_armed_profiles"], json!([1]));
     gate.buttons(&physical_input(3, 2));
     (gate, revision)
 }
@@ -627,7 +768,8 @@ fn crosshair_gate_pauses_after_grace_recovers_and_stops_on_release() {
     gate.buttons(&physical_input(2, 3));
     let stopped = gate.snapshot();
     assert_eq!(stopped["state"], "Stopped");
-    assert_eq!(stopped["crosshair_profile_id"], 1);
+    assert!(stopped["crosshair_profile_id"].is_null());
+    assert_eq!(stopped["real_armed_profiles"], json!([1]));
     assert!(!gate.movement.driver.axes_taken() && !gate.movement.has_pending());
 }
 

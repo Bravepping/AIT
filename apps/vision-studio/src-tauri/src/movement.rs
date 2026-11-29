@@ -32,7 +32,7 @@ pub trait KmBoxDriver {
     fn submit_relative(&mut self, movement: RelativeMove, context: MoveContext) -> Result<(), &'static str>;
     fn ready(&self) -> bool { true }
     fn can_arm_live(&self) -> bool { false }
-    fn start_live(&mut self, _mask: u8, _mask_axes: bool) -> Result<(), &'static str> { Err("真实控制接口未连接") }
+    fn start_live_many(&mut self, _entries: &[(u8, bool)]) -> Result<(), &'static str> { Err("真实控制接口未连接") }
     fn take_over(&mut self, _: HeldInput) -> Result<(), &'static str> { Err("真实控制接口未连接") }
     fn axes_taken(&self) -> bool { false }
     fn stop_live(&mut self) {}
@@ -94,6 +94,7 @@ pub(crate) struct RuntimeDriver {
     permission: LivePermission,
     restored: bool,
     box_busy: bool,
+    armed_entries: Vec<(u8, bool)>,
     mask_axes: bool,
     recovery_unconfirmed: bool,
     connected_device: String,
@@ -167,6 +168,7 @@ impl RuntimeDriver {
     pub fn reset_connection(&mut self) {
         self.permission = LivePermission::Stopped;
         self.restored = false;
+        self.armed_entries.clear();
         self.mask_axes = false;
         self.outstanding = None;
     }
@@ -188,19 +190,31 @@ impl KmBoxDriver for RuntimeDriver {
 
     fn can_arm_live(&self) -> bool { self.restored && !self.box_busy && self.ready() }
 
-    fn start_live(&mut self, mask: u8, mask_axes: bool) -> Result<(), &'static str> {
+    fn start_live_many(&mut self, entries: &[(u8, bool)]) -> Result<(), &'static str> {
+        if entries.is_empty() || entries.len() > 31 { return Err("真实跟随需要 1–31 个待命热键"); }
+        let mut seen = [false; 32];
+        let mut payload = Vec::with_capacity(entries.len());
+        for &(mask, mask_axes) in entries {
+            if !(1..=31).contains(&mask) || std::mem::replace(&mut seen[mask as usize], true) {
+                return Err("真实跟随热键无效或重复");
+            }
+            payload.push(serde_json::json!({"mask":mask, "mask_axes":mask_axes}));
+        }
         if self.outstanding.is_some() { return Err("上一条 KMBox 命令尚未完成"); }
         if !self.restored { return Err("请先确认 KMBox 已解除物理 X/Y 屏蔽"); }
         self.pipe.as_ref().ok_or("KMBox 控制进程未连接")?
-            .message(&serde_json::json!({"cmd":"auto_enable", "mask": mask, "mask_axes": mask_axes}))
+            .message(&serde_json::json!({"cmd":"auto_enable", "entries":payload}))
             .map_err(|_| "KMBox 武装传输失败")?;
-        self.mask_axes = mask_axes;
+        self.armed_entries = entries.to_vec();
+        self.mask_axes = false;
         self.permission = LivePermission::Armed;
         Ok(())
     }
 
     fn take_over(&mut self, held: HeldInput) -> Result<(), &'static str> {
         if !matches!(self.permission, LivePermission::Armed) { return Err("KMBox 未武装"); }
+        self.mask_axes = self.armed_entries.iter().find(|&&(mask, _)| mask == held.mask)
+            .map(|&(_, mask_axes)| mask_axes).ok_or("KMBox 未武装该热键")?;
         self.takeover_id += 1;
         if self.mask_axes {
             self.restored = false;
@@ -211,7 +225,7 @@ impl KmBoxDriver for RuntimeDriver {
         }
         self.permission = LivePermission::Masking(Instant::now());
         self.pipe.as_ref().ok_or("KMBox 控制进程未连接")?.message(&serde_json::json!({
-            "cmd":"auto_takeover", "id":self.takeover_id, "report":held.report, "report_at_ms":held.at_ms,
+            "cmd":"auto_takeover", "id":self.takeover_id, "mask":held.mask, "report":held.report, "report_at_ms":held.at_ms,
         })).map_err(|_| "KMBox 接管传输失败")?;
         Ok(())
     }
@@ -219,6 +233,8 @@ impl KmBoxDriver for RuntimeDriver {
     fn axes_taken(&self) -> bool { matches!(self.permission, LivePermission::Active) }
 
     fn stop_live(&mut self) {
+        self.armed_entries.clear();
+        self.mask_axes = false;
         if !matches!(self.permission, LivePermission::Stopped) {
             self.permission = LivePermission::Stopped;
             self.outstanding = None;

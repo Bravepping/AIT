@@ -288,7 +288,10 @@ fn verify_controller() -> Result<Value, String> {
     gate.buttons(&input(0, 0));
     let toggle = gate.buttons(&input(8, 0)).ok_or("单键切换没有开始")?;
     check(toggle["profile_id"] == 2 && toggle["candidate"]["class"] == 2, "单类别切换失效")?;
-    check(gate.buttons(&input(0,0)).is_none(), "Toggle 在松开时停止")?;
+    gate.buttons(&input(0, 0));
+    let latched = gate.snapshot();
+    check(latched["state"] == "Running" && latched["profile_id"] == 2
+        && latched["candidate"]["class"] == 2, "Toggle 在松开时停止")?;
     let stopped = gate.buttons(&input(8, 0)).ok_or("第二次按下未停止")?;
     check(stopped["candidate"].is_null(), "Toggle 关闭后仍保留候选")?;
     gate.buttons(&input(0, 0));

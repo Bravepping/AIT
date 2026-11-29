@@ -160,9 +160,9 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                     event = wait(lambda item: item.get("kind") == "move_status" and item["id"] == command_id)
                     assert event["status"] == expected, event
 
-                def auto_intent(command_id, held, *, lifetime=45):
+                def auto_intent(command_id, held, *, lifetime=45, mask=3):
                     send("relative_move", dx=1, dy=-1, id=command_id,
-                         expires_at_ms=time.time_ns() // 1_000_000 + lifetime, hold_mask=3,
+                         expires_at_ms=time.time_ns() // 1_000_000 + lifetime, hold_mask=mask,
                          report=held["reports"], report_at_ms=held["report_at_ms"])
 
                 def auto_arm(*, idle_timeout=False):
@@ -174,8 +174,9 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                     assert keys(1)["xy_status"] == "restored"
                     return keys(3, idle=True)
 
-                def take_over(takeover_id, held):
-                    send("auto_takeover", id=takeover_id, report=held["reports"], report_at_ms=held["report_at_ms"])
+                def take_over(takeover_id, held, *, mask=None):
+                    fields = {} if mask is None else {"mask": mask}
+                    send("auto_takeover", id=takeover_id, report=held["reports"], report_at_ms=held["report_at_ms"], **fields)
 
                 def takeover_status(takeover_id, expected):
                     event = wait(lambda item: item.get("kind") == "auto_takeover_status" and item["id"] == takeover_id)
@@ -304,6 +305,53 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                         keys(0)
                         assert mask_commands.empty()
                         assert axes_status("restored")["xy_status"] == "restored"
+
+                        entries = [{"mask": 2, "mask_axes": True}, {"mask": 8, "mask_axes": False}]
+                        keys(8, idle=True)
+                        send("auto_enable", entries=entries)
+                        wait(lambda item: item.get("kind") == "auto_unavailable")
+                        keys(1, idle=True)  # The unbound left button does not block arming.
+                        send("auto_enable", entries=entries + [entries[0]])
+                        wait(lambda item: item.get("kind") == "auto_unavailable")
+                        send("auto_enable", entries=entries)
+                        wait(lambda item: item.get("kind") == "auto_available")
+                        held = keys(3, idle=True)
+                        take_over(7, held)
+                        takeover_status(7, "rejected")  # Multiple entries require explicit mask.
+                        take_over(8, held, mask=1)
+                        takeover_status(8, "rejected")  # Physically held, but unauthorized.
+                        take_over(9, held, mask=8)
+                        takeover_status(9, "rejected")  # Authorized, but not held.
+                        auto_intent(10, held, mask=2)
+                        status(10, "rejected")
+                        take_over(10, held, mask=2)
+                        mask_packet(0x60)
+                        takeover_status(10, "acknowledged")
+                        held = keys(11, idle=True)
+                        take_over(11, held, mask=8)
+                        takeover_status(11, "rejected")
+                        auto_intent(11, held, mask=8)
+                        status(11, "rejected")
+                        auto_intent(12, held, mask=2)
+                        assert moves.get(timeout=2) == expected
+                        status(12, "acknowledged")
+                        keys(9)
+                        mask_packet(0)
+                        axes_status("restored")
+                        send("auto_enable", entries=entries)
+                        wait(lambda item: item.get("kind") == "auto_unavailable")  # Side is still held.
+                        keys(1, idle=True)
+                        send("auto_enable", entries=entries)
+                        wait(lambda item: item.get("kind") == "auto_available")
+                        held = keys(9, idle=True)
+                        take_over(12, held, mask=8)
+                        takeover_status(12, "acknowledged")
+                        auto_intent(13, held, mask=8)
+                        assert moves.get(timeout=2) == expected
+                        status(13, "acknowledged")
+                        keys(1, idle=True)
+                        assert mask_commands.empty()
+                        assert axes_status("restored")["xy_status"] == "restored"
                     elif controller:
                         held = keys(3, idle=True)
                         command = subprocess.check_output([str(controller), "--verify-kmbox-commands",
@@ -375,7 +423,7 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
         expected_commands.add(0x23234343)
     if auto_tracking or controller:
         expected_commands.add(0xaede7345)
-        assert commands.count(0xaede7345) == (4 if auto_tracking else 1)
+        assert commands.count(0xaede7345) == (6 if auto_tracking else 1)
     assert set(commands) == expected_commands, commands
     result = {"status": "PASS", "input": "simulated UDP device", "physical_keys": 5,
               "stale_report_locks": True, "move_rejected": True,
@@ -389,7 +437,8 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                        "terminal_status_duplicate_expiry_and_release": bool(controller) or auto_tracking})
     if auto_tracking:
         result.update({"movement_requires_matching_mask_ack": True, "release_before_mask_ack_restores_axes": True,
-                       "restore_ack_required_on_reconnect": True})
+                       "restore_ack_required_on_reconnect": True, "multi_entry_standby": True,
+                       "per_entry_axis_masking": True, "unregistered_takeover_rejected": True})
     output.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
 

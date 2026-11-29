@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -84,8 +85,11 @@ namespace VisionHardwareCheck
 #if KMBOX_AUTO_TRACKING
         volatile bool autoAllowed;
         volatile bool autoHold;
-        int autoHotkey = LeftRight;
-        bool autoMaskAxes = true;
+        volatile bool autoTakeoverConfirmed;
+        readonly Dictionary<int, bool> autoEntries = new Dictionary<int, bool>();
+        int autoUnionMask;
+        volatile int autoHotkey;
+        volatile bool autoMaskAxes;
         bool pendingAuto;
         uint mouseMask;
         long lastLink = -1;
@@ -355,17 +359,32 @@ namespace VisionHardwareCheck
 #if KMBOX_AUTO_TRACKING
         internal bool EnableAuto(int mask, bool maskAxes)
         {
-            if (mask < 1 || mask > 31) return false;
+            return EnableAuto(new Dictionary<int, bool> { { mask, maskAxes } });
+        }
+
+        internal bool EnableAuto(IReadOnlyDictionary<int, bool> entries)
+        {
+            if (entries == null || entries.Count < 1 || entries.Count > 31) return false;
+            int unionMask = 0;
+            foreach (var entry in entries)
+            {
+                if (entry.Key < 1 || entry.Key > 31) return false;
+                unionMask |= entry.Key;
+            }
             lock (commands)
             {
                 var current = Current;
                 if (closing || closeRequested || halted || busy || pending != null || autoAllowed ||
                     axisStatus != "restored" || !current.Connected || !current.Monitoring ||
                     current.Age < 0 || current.Age > ReportTimeoutMs || current.Buttons < 0 ||
-                    (current.Buttons & mask) != 0)
+                    (current.Buttons & unionMask) != 0)
                     return false;
-                autoHotkey = mask;
-                autoMaskAxes = maskAxes;
+                autoEntries.Clear();
+                foreach (var entry in entries) autoEntries.Add(entry.Key, entry.Value);
+                autoUnionMask = unionMask;
+                autoHotkey = 0;
+                autoMaskAxes = false;
+                autoHold = autoTakeoverConfirmed = false;
                 autoAllowed = true;
                 return true;
             }
@@ -376,7 +395,10 @@ namespace VisionHardwareCheck
             lock (commands)
             {
                 autoAllowed = false;
-                autoHold = false;
+                autoHold = autoTakeoverConfirmed = false;
+                autoEntries.Clear();
+                autoUnionMask = autoHotkey = 0;
+                autoMaskAxes = false;
                 stopVersion++;
                 if (pendingAuto) pending = null;
                 pendingAuto = false;
@@ -386,12 +408,24 @@ namespace VisionHardwareCheck
 
         internal bool TakeOver(int number, long reportAtMs, Action<string> outcome)
         {
+            return TakeOver(null, number, reportAtMs, outcome);
+        }
+
+        internal bool TakeOver(int? requestedMask, int number, long reportAtMs, Action<string> outcome)
+        {
             lock (commands)
             {
+                if (!requestedMask.HasValue && autoEntries.Count != 1) return false;
+                int mask = requestedMask ?? autoUnionMask;
+                bool maskAxes;
+                var current = Current;
                 if (!autoAllowed || autoHold || halted || closing || closeRequested || pending != null ||
-                    (autoMaskAxes ? axisStatus != "restored" : axisStatus == "recovery_pending") ||
-                    !Current.Connected || !Current.Monitoring) return false;
+                    axisStatus != "restored" || !current.Connected || !current.Monitoring ||
+                    current.Buttons < 0 || current.Age > ReportTimeoutMs ||
+                    !autoEntries.TryGetValue(mask, out maskAxes) || (current.Buttons & mask) != mask) return false;
                 int version = stopVersion;
+                autoHotkey = mask;
+                autoMaskAxes = maskAxes;
                 autoHold = true;
                 pendingAuto = true;
                 pending = delegate
@@ -399,8 +433,8 @@ namespace VisionHardwareCheck
                     try
                     {
                         DrainReports();
-                        bool holdValid = autoAllowed && version == stopVersion && PhysicalHold(autoHotkey, number, reportAtMs);
-                        if (!autoMaskAxes)
+                        bool holdValid = autoAllowed && version == stopVersion && PhysicalHold(mask, number, reportAtMs);
+                        if (!maskAxes)
                         {
                             if (!holdValid)
                             {
@@ -409,14 +443,15 @@ namespace VisionHardwareCheck
                                 return;
                             }
                             UpdateCombo();
+                            bool confirmed = ConfirmAutoTakeover(version);
                             Publish();
-                            outcome(autoAllowed && version == stopVersion ? "acknowledged" : "cancelled");
+                            outcome(confirmed ? "acknowledged" : "cancelled");
                             return;
                         }
                         axisStatus = "masking";
                         uint flags = mouseMask | MouseAxes;
                         if (!Exchange("屏蔽物理 X/Y", MaskMouseCommand, flags, null, 200, false,
-                            () => autoAllowed && version == stopVersion && PhysicalHold(autoHotkey, number, reportAtMs)))
+                            () => autoAllowed && version == stopVersion && PhysicalHold(mask, number, reportAtMs)))
                         {
                             axisStatus = "restored";
                             StopAuto();
@@ -427,9 +462,10 @@ namespace VisionHardwareCheck
                         axisStatus = "masked";
                         DrainReports();
                         UpdateCombo();
+                        bool masked = ConfirmAutoTakeover(version);
                         Publish();
                         log("KMBox 已应答屏蔽物理 X/Y");
-                        outcome(autoAllowed && version == stopVersion ? "acknowledged" : "cancelled");
+                        outcome(masked ? "acknowledged" : "cancelled");
                     }
                     catch
                     {
@@ -441,6 +477,22 @@ namespace VisionHardwareCheck
             }
             wake.Set();
             return true;
+        }
+
+        bool ConfirmAutoTakeover(int version)
+        {
+            lock (commands)
+            {
+                if (!autoAllowed || version != stopVersion) return false;
+                autoTakeoverConfirmed = true;
+                return true;
+            }
+        }
+
+        bool AutoCanMove(int mask)
+        {
+            return autoAllowed && autoTakeoverConfirmed && mask == autoHotkey &&
+                axisStatus == (autoMaskAxes ? "masked" : "restored");
         }
 
         bool RestoreAxes()
@@ -475,7 +527,7 @@ namespace VisionHardwareCheck
         internal bool MoveHeld(int x, int y, long id, long expiresAtMs, int mask, int number, long reportAtMs, Action<string> outcome)
         {
 #if KMBOX_AUTO_TRACKING
-            if (mask != autoHotkey || !autoAllowed || (autoMaskAxes ? axisStatus != "masked" : axisStatus == "recovery_pending")) return false;
+            if (!AutoCanMove(mask)) return false;
             var current = Current;
             bool linkHeld = current.HoldLatched;
 #else
@@ -488,7 +540,7 @@ namespace VisionHardwareCheck
             return QueueRelative(x, y, 24, clock.ElapsedMilliseconds + (expiresAtMs - utc), () =>
             {
 #if KMBOX_AUTO_TRACKING
-                if (!autoAllowed || (autoMaskAxes ? axisStatus != "masked" : axisStatus == "recovery_pending") ||
+                if (!AutoCanMove(mask) ||
                     EpochMs(PreciseUtcNow()) - EpochMs(linkAt) > ReportTimeoutMs) return false;
 #endif
                 return EpochMs(PreciseUtcNow()) < expiresAtMs && PhysicalHold(mask, number, reportAtMs);
@@ -528,7 +580,7 @@ namespace VisionHardwareCheck
 #if KMBOX_AUTO_TRACKING
                 if (id != 0)
                 {
-                    if (!autoAllowed || (autoMaskAxes && axisStatus != "masked") || axisStatus == "recovery_pending" ||
+                    if (!AutoCanMove(autoHotkey) ||
                         !current.Connected || !current.Monitoring || current.Buttons < 0 ||
                         (!current.HoldLatched && current.Age > ReportTimeoutMs)) return false;
                 }
@@ -890,7 +942,7 @@ namespace VisionHardwareCheck
         void ResetReports()
         {
 #if KMBOX_AUTO_TRACKING
-            autoAllowed = false;
+            StopAuto();
 #endif
             lastReport = -1;
             lastReportAt = default(DateTime);

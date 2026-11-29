@@ -57,6 +57,38 @@ internal static class MonitorHost
         return message.TryGetValue(key, out value) ? Convert.ToString(value) : "";
     }
 
+#if KMBOX_AUTO_TRACKING
+    static bool EnableAuto(KmBox device, Dictionary<string, object> message)
+    {
+        object rawEntries;
+        if (message.TryGetValue("entries", out rawEntries))
+        {
+            var array = rawEntries as System.Collections.IList;
+            if (array == null || array.Count < 1 || array.Count > 31) return false;
+            var entries = new Dictionary<int, bool>();
+            foreach (object item in array)
+            {
+                var entry = item as Dictionary<string, object>;
+                object mask, maskAxes;
+                if (entry == null || !entry.TryGetValue("mask", out mask) || !(mask is int) ||
+                    !entry.TryGetValue("mask_axes", out maskAxes) || !(maskAxes is bool) ||
+                    (int)mask < 1 || (int)mask > 31 || entries.ContainsKey((int)mask)) return false;
+                entries.Add((int)mask, (bool)maskAxes);
+            }
+            return device.EnableAuto(entries);
+        }
+        int legacyMask = KmBox.LeftRight;
+        string maskText = Value(message, "mask");
+        if (!string.IsNullOrEmpty(maskText) && (!int.TryParse(maskText, out legacyMask) || legacyMask < 1 || legacyMask > 31))
+            throw new ArgumentException("无效的自动跟随按键掩码");
+        bool legacyMaskAxes = true;
+        string maskAxesText = Value(message, "mask_axes");
+        if (!string.IsNullOrEmpty(maskAxesText) && !bool.TryParse(maskAxesText, out legacyMaskAxes))
+            throw new ArgumentException("无效的物理轴屏蔽设置");
+        return device.EnableAuto(legacyMask, legacyMaskAxes);
+    }
+#endif
+
     static void Main()
     {
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
@@ -134,15 +166,7 @@ internal static class MonitorHost
                             break;
 #if KMBOX_AUTO_TRACKING
                         case "auto_enable":
-                            int autoMask = KmBox.LeftRight;
-                            string maskText = Value(message, "mask");
-                            if (!string.IsNullOrEmpty(maskText) && (!int.TryParse(maskText, out autoMask) || autoMask < 1 || autoMask > 31))
-                                throw new ArgumentException("无效的自动跟随按键掩码");
-                            bool maskAxes = true;
-                            string maskAxesText = Value(message, "mask_axes");
-                            if (!string.IsNullOrEmpty(maskAxesText) && !bool.TryParse(maskAxesText, out maskAxes))
-                                throw new ArgumentException("无效的物理轴屏蔽设置");
-                            Emit(device.EnableAuto(autoMask, maskAxes) ? new { kind = "auto_available" } : new { kind = "auto_unavailable" });
+                            Emit(new { kind = EnableAuto(device, message) ? "auto_available" : "auto_unavailable" });
                             break;
                         case "auto_takeover":
                             int triggerReport;
@@ -152,7 +176,12 @@ internal static class MonitorHost
                                 !long.TryParse(Value(message, "report_at_ms"), out triggerAt))
                                 throw new ArgumentException("无效的接管报文");
                             Action<string> takeover = status => Emit(new { kind = "auto_takeover_status", id = takeoverId, status = status });
-                            if (!device.TakeOver(triggerReport, triggerAt, takeover)) takeover("rejected");
+                            int triggerMask;
+                            bool accepted = message.ContainsKey("mask")
+                                ? int.TryParse(Value(message, "mask"), out triggerMask) && triggerMask >= 1 && triggerMask <= 31 &&
+                                    device.TakeOver(triggerMask, triggerReport, triggerAt, takeover)
+                                : device.TakeOver(triggerReport, triggerAt, takeover);
+                            if (!accepted) takeover("rejected");
                             break;
                         case "auto_stop":
                             device.StopAuto();

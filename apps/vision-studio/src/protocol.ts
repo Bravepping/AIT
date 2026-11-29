@@ -86,6 +86,7 @@ export type DryRun = {
   scheduled?: number; expired?: number
   queue_ms?: number | null
   crosshair_profile_id?: number | null
+  real_armed_profiles?: number[]
   crosshair_found?: boolean | null
   crosshair_pixels?: number | null
   crosshair_paused?: boolean

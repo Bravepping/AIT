@@ -164,6 +164,8 @@ dd span { color: var(--muted); font-size: 12px; font-weight: 400; }
 .key-chip { min-height: 32px; display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; margin: 0;
   background: var(--field); border: 1px solid var(--border); border-radius: 6px; color: var(--muted); font-size: 13px; }
 .key-chip.down { color: var(--accent); border-color: #427563; }
+.standby-list { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 6px; }
+.standby-list .key-chip { display: block; overflow-wrap: anywhere; }
 input[type="checkbox"] { accent-color: var(--accent); }
 .section-toolbar + label { margin-top: 14px; }
 

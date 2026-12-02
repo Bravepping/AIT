@@ -75,6 +75,7 @@ export const newProfile = (id: number): Profile => ({
 export type Preferences = {
   boxAddress: string; boxPort: number | ''; boxUuid: string; monitorPort: number
   engine: Engine; model: string; source: string; preview: number
+  showRange?: boolean; showBoxes?: boolean
   crosshair: CrosshairSettings
 }
 
@@ -181,12 +182,17 @@ export function parseBackup(serialized: string): Backup {
   if (typeof p.boxAddress !== 'string' || p.boxAddress.length > 64 || typeof p.boxUuid !== 'string' || p.boxUuid.length > 11 ||
     (p.boxPort !== '' && !integer(p.boxPort, 1, 65535)) || !integer(p.monitorPort, 1024, 49151) ||
     !engines.includes(p.engine as Engine) || typeof p.model !== 'string' || !/^[^/\\:*?"<>|]+\.onnx$/i.test(p.model) ||
-    typeof p.source !== 'string' || p.source.length > 512 || ![5, 10, 15, 30, 60].includes(Number(p.preview))) {
+    typeof p.source !== 'string' || p.source.length > 512 || ![5, 10, 15, 30, 60].includes(Number(p.preview)) ||
+    (p.showRange !== undefined && typeof p.showRange !== 'boolean') ||
+    (p.showBoxes !== undefined && typeof p.showBoxes !== 'boolean')) {
     throw new Error('设备或推理偏好格式有误')
   }
   if (!Array.isArray(data.enabledClasses) || !data.enabledClasses.every((v) => integer(v, 0, 6))) throw new Error('类别列表格式有误')
   const { boxAddress, boxPort, boxUuid, monitorPort, engine, model, source } = p as Preferences
   return makeBackup(profiles, [...new Set(data.enabledClasses as number[])],
     integer(data.selection, 1, 0xffffffff) && ids.has(data.selection) ? data.selection : profiles[0]!.id,
-    { boxAddress, boxPort, boxUuid, monitorPort, engine, model, source, preview: Number(p.preview), crosshair: parseCrosshair(p.crosshair) })
+    { boxAddress, boxPort, boxUuid, monitorPort, engine, model, source, preview: Number(p.preview),
+      showRange: typeof p.showRange === 'boolean' ? p.showRange : true,
+      showBoxes: typeof p.showBoxes === 'boolean' ? p.showBoxes : true,
+      crosshair: parseCrosshair(p.crosshair) })
 }

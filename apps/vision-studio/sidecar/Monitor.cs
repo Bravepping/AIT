@@ -3,9 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
-using System.Threading;
 using System.Web.Script.Serialization;
 using VisionHardwareCheck;
 
@@ -16,8 +14,6 @@ internal static class MonitorHost
     static readonly Stopwatch clock = Stopwatch.StartNew();
     static long lastSent = -100;
     static KmBox.Snapshot previous;
-    static CancellationTokenSource confirmation;
-    static Thread confirmationThread;
 
     static void Emit(object message)
     {
@@ -109,31 +105,6 @@ internal static class MonitorHost
                     }
                     switch (command)
                     {
-                        case "confirm_input":
-                            string[] pairing = Value(message, "pairing").Trim().Split('/');
-                            IPAddress inputAddress;
-                            if (pairing.Length != 2 || !IPAddress.TryParse(pairing[0], out inputAddress) ||
-                                inputAddress.AddressFamily != AddressFamily.InterNetwork || inputAddress.Equals(IPAddress.Any) ||
-                                inputAddress.GetAddressBytes()[0] >= 224)
-                                throw new ArgumentException("配对信息格式无效，请复制设备 A 窗口中的整行");
-                            byte[] key = ButtonConfirmation.ParseKey(pairing[1]);
-                            StopConfirmation();
-                            confirmation = new CancellationTokenSource();
-                            var token = confirmation.Token;
-                            confirmationThread = new Thread(() =>
-                            {
-                                bool first = true;
-                                try { ButtonConfirmation.Poll(inputAddress, key, (mask, at) =>
-                                {
-                                    if (first) { Emit(new { kind = "log", text = "设备 A 按键确认已配对" }); first = false; }
-                                    Emit(new { kind = "kmbox_confirmation", mask = mask, at_ms = at });
-                                }, token); }
-                                catch (SocketException) { Emit(new { kind = "kmbox_error", error = "设备 A 确认连接不可用" }); }
-                            }) { IsBackground = true };
-                            confirmationThread.Start();
-                            Emit(new { kind = "log", text = "已请求设备 A 按键确认，等待新鲜读数" });
-                            break;
-                        case "stop_confirmation": StopConfirmation(); break;
                         case "connect":
                             IPEndPoint endpoint;
                             uint uuid;
@@ -212,17 +183,5 @@ internal static class MonitorHost
                 }
             }
         }
-        StopConfirmation();
-    }
-
-    static void StopConfirmation()
-    {
-        if (confirmation == null) return;
-        confirmation.Cancel();
-        confirmationThread.Join();
-        confirmation.Dispose();
-        confirmation = null;
-        confirmationThread = null;
-        Emit(new { kind = "kmbox_confirmation", at_ms = 0 });
     }
 }

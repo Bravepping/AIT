@@ -92,6 +92,7 @@ class VisionWorker:
         self.preview_fps = 0
         self.preview_id = 0
         self.preview_raw = False
+        self.preview_boxes = True
         self.preview_frames = 0
         self.preview_output = threading.Lock()
         self.runtime = None
@@ -448,7 +449,7 @@ class VisionWorker:
             fields = {"error": str(ex)}
         self.emit("sample", sample=sample_id, model=model_id, **fields)
 
-    def set_preview(self, fps, preview_id, error=None, *, raw=False):
+    def set_preview(self, fps, preview_id, error=None, *, raw=False, boxes=True):
         with self.preview_output:
             with self.changed:
                 if preview_id < self.preview_id or (error is not None and preview_id != self.preview_id):
@@ -456,9 +457,11 @@ class VisionWorker:
                 self.preview_fps = fps if fps in (5, 10, 15, 30, 60) else 0
                 self.preview_id = preview_id
                 self.preview_raw = raw
+                self.preview_boxes = bool(boxes)
                 count = self.preview_frames
                 self.changed.notify_all()
-            self.emit("preview_state", fps=self.preview_fps, preview=preview_id, frames=count, error=error)
+            self.emit("preview_state", fps=self.preview_fps, preview=preview_id, frames=count,
+                      boxes=self.preview_boxes, error=error)
 
     def run_preview(self):
         last_key = None
@@ -468,7 +471,9 @@ class VisionWorker:
                 self.changed.wait_for(lambda: self.closed or self.preview_fps and self.frame is not None, timeout=0.25)
                 if self.closed:
                     return
-                fps, preview_id, raw = self.preview_fps, self.preview_id, self.preview_raw
+                fps, preview_id, raw, show_boxes = (
+                    self.preview_fps, self.preview_id, self.preview_raw, self.preview_boxes
+                )
                 frame, result = self.frame, self.result
             if not fps or frame is None:
                 continue
@@ -477,7 +482,7 @@ class VisionWorker:
                 time.sleep(interval - now)
                 continue
             sequence, source, rgb, frame_at, _ = frame
-            annotated = not raw and result is not None and result[1] == source and frame_at - result[4] <= 250
+            annotated = show_boxes and not raw and result is not None and result[1] == source and frame_at - result[4] <= 250
             if annotated:
                 sequence, source, model, rgb, frame_at, boxes = result
             else:
@@ -590,7 +595,12 @@ def main():
                 elif command == "sample":
                     worker.sample(message["sample"], message["model"], message["path"])
                 elif command == "preview":
-                    worker.set_preview(message["fps"], message["preview"], raw=message.get("raw", False))
+                    worker.set_preview(
+                        message["fps"],
+                        message["preview"],
+                        raw=message.get("raw", False),
+                        boxes=message.get("boxes", True),
+                    )
                 elif command == "cuda_check":
                     worker.check_cuda()
                 elif command == "crosshair":

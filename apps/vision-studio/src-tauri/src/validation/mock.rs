@@ -107,50 +107,6 @@ fn verify_conversion() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(feature = "kmbox-hold-diagnostics"))]
-fn verify_held_confirmation() -> Result<(), String> {
-    let mut gate = setup(MockKmBox::default())?;
-    let input_report = |mask, age| {
-        let mut event = input(mask, age);
-        event["link_at_ms"] = json!(now_ms());
-        event
-    };
-    let confirmation = |mask| json!({"mask":mask,"at_ms":now_ms()});
-    check(gate.confirm_buttons(&confirmation(3)).is_none() && gate.target_sample().is_none(),
-        "设备 A 的读数单独触发了候选")?;
-    gate.buttons(&input_report(3, 1100));
-    std::thread::sleep(Duration::from_millis(5));
-    let accepted = gate.confirm_buttons(&confirmation(3)).ok_or("真实按键报告触发后未接入确认")?;
-    check(accepted["hold_confirmed"] == true, "缺少已确认状态")?;
-    std::thread::sleep(Duration::from_millis(85));
-    gate.confirm_buttons(&confirmation(3));
-    send_frame(&mut gate, 2, &NEXT);
-    std::thread::sleep(Duration::from_millis(35));
-    let stale = json!({"connected":true,"monitoring":true,"buttons":-1,"age_ms":1220,"link_at_ms":now_ms()});
-    check(gate.buttons(&stale).is_none() && gate.tick().is_none() && gate.target_sample().is_some(),
-        "已有真实触发和实时确认，但静止时跟随停止")?;
-    let release = gate.confirm_buttons(&confirmation(1)).ok_or("读到松手未触发清理")?;
-    check(release["candidate"].is_null() && gate.target_sample().is_none(), "松手保留了候选")?;
-    std::thread::sleep(Duration::from_millis(3));
-    gate.confirm_buttons(&confirmation(3));
-    check(gate.target_sample().is_none(), "确认恢复后自行触发")?;
-
-    for (event, reason) in [("confirmation_lost", "设备 A 持键确认或 KMBox 连接应答已过期"),
-        ("link_lost", "KMBox 监控已断开或停止")] {
-        let mut gate = setup(MockKmBox::default())?;
-        gate.buttons(&input_report(3, 0));
-        gate.confirm_buttons(&confirmation(3));
-        let result = if event == "confirmation_lost" {
-            gate.confirm_buttons(&json!({"at_ms":0}))
-        } else {
-            gate.buttons(&json!({"connected":false,"monitoring":false}))
-        }.ok_or("失联未锁止")?;
-        check(result["state"] == "Fault" && result["candidate"].is_null() && result["reason"] == reason,
-            "失联时未清理候选")?;
-    }
-    Ok(())
-}
-
 #[cfg(all(test, not(feature = "kmbox-hold-diagnostics")))]
 fn check_event_release(mask: u8, release: u8, hold_ms: u64) {
     let mut gate = setup(MockKmBox::default()).unwrap();
@@ -845,8 +801,6 @@ fn real_tracking_faults_clear_candidates_and_require_new_arm() {
 pub(super) fn verify() -> Result<Value, String> {
     verify_conversion()?;
     verify_tracking()?;
-    #[cfg(not(feature = "kmbox-hold-diagnostics"))]
-    verify_held_confirmation()?;
 
     let mut calibrated = setup(MockKmBox::default())?;
     let measurement = serde_json::to_value(crate::calibration::estimate(13.0, 13.0)?)
@@ -953,7 +907,6 @@ pub(super) fn verify() -> Result<Value, String> {
     Ok(json!({"result":"PASS","hardware":"simulated","rapid_start_stop_cycles":100,
         "strict_chord_and_release":true,"stale_input_and_video":true,"loss_and_rearm":true,
         "field_calibration_replayed":{"signed_scale":target["candidate"]["signed_scale"],"relative":target["candidate"]["relative"]},
-        "held_confirmation":true,
         "out_of_order_report":true,
         "network_and_driver_failure":true,"emergency_stop":true,"expired_and_duplicate_commands":true,
         "rate_limit_and_latest_only":true,"dead_zone_smoothing_axis_limit":true,"target_switch_confirmation":true}))

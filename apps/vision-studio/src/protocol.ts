@@ -5,7 +5,7 @@ export type Command =
   | { cmd: 'discover' | 'cuda_check' }
   | { cmd: 'stream'; source: number; name: string; url: string }
   | { cmd: 'model'; model: number; provider: Engine; filename?: string }
-  | { cmd: 'preview'; fps: number; preview: number; raw?: boolean }
+  | { cmd: 'preview'; fps: number; preview: number; raw?: boolean; boxes?: boolean }
   | { cmd: 'crosshair'; enabled: boolean; center_pct: [number, number]; radius_px: number; min_pixels: number;
       mode: 'gate' | 'dynamic'; max_offset_px: number; grace_frames: number; colors: [number, number, number, number][] }
   | { cmd: 'sample_pixel'; sample: number; x_norm: number; y_norm: number }
@@ -14,8 +14,6 @@ export type MonitorCommand =
   | { cmd: 'connect'; ip: string; port: number; uuid: string }
   | { cmd: 'monitor'; port: number }
   | { cmd: 'stop_monitor' | 'disconnect' | 'trace_wire' }
-  | { cmd: 'confirm_input'; pairing: string }
-  | { cmd: 'stop_confirmation' }
 
 export type Stream = {
   kind: 'stream'
@@ -90,7 +88,6 @@ export type DryRun = {
   crosshair_found?: boolean | null
   crosshair_pixels?: number | null
   crosshair_paused?: boolean
-  hold_confirmed?: boolean
   event_hold_age_ms?: number | null
   observation?: {
     at_ms: number; button_age_ms: number | null; button_mask: number | null; button_report: number | null

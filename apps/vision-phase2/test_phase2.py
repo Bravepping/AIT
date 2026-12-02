@@ -283,6 +283,13 @@ def verify_crosshair():
         worker.set_preview(30, 1, raw=True)
         assert receive("preview_state")["preview"] == 2
         assert worker.preview_id == 2 and worker.preview_fps == 0 and not worker.preview_raw
+        worker.set_preview(30, 3, boxes=False)
+        preview_off = receive("preview_state")
+        assert preview_off["preview"] == 3 and preview_off["fps"] == 30 and preview_off["boxes"] is False
+        assert not worker.preview_boxes
+        worker.set_preview(0, 4)
+        preview_reset = receive("preview_state")
+        assert preview_reset["preview"] == 4 and preview_reset["boxes"] is True and worker.preview_boxes
         worker.sample_pixel(1, 0.2, 0.1)
         assert receive("crosshair_sample").get("error")
         with patch("worker.VisionModel", TestModel):

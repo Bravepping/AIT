@@ -53,7 +53,6 @@ const backupInput = ref<HTMLInputElement | null>(null)
 const previousBackup = ref(saved<Backup | null>('vision-v17-previous-backup', null))
 const configStatus = ref('')
 const configFailed = ref(false)
-const inputPairing = ref('')
 const kmBox = shallowRef<KmBox | null>(null)
 const xyRecoveryPending = ref(false)
 const dryRun = shallowRef<DryRun>({ kind: 'dry_run', state: 'Idle', armed: false, active: false,
@@ -117,7 +116,10 @@ const rangeDiagram = computed(() => {
 const inference = shallowRef<(Inference & { fps?: number }) | null>(null)
 const previewRate = ref(0)
 const preferredPreview = ref(previewRates.includes(preferences.preview) ? preferences.preview : 30)
+const showPreviewRange = ref(preferences.showRange ?? true)
+const showPreviewBoxes = ref(preferences.showBoxes ?? true)
 const previewImage = ref('')
+const previewNaturalDims = ref<[number, number] | null>(null)
 const crosshairSampling = ref<{ colorId: number; request: number | null; previousPreviewRate: number } | null>(null)
 const crosshairSampleMessage = ref('')
 const crosshairSyncError = ref(false)
@@ -135,6 +137,95 @@ let session = 0
 let sourceRevision = 0
 let modelRevision = 0
 let previewRevision = 0
+let lastPreviewRateLogged = 0
+
+function onPreviewImageLoad(event: Event) {
+  const image = event.currentTarget as HTMLImageElement
+  if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+    previewNaturalDims.value = [image.naturalWidth, image.naturalHeight]
+  }
+}
+
+function bitCount(mask: number) {
+  let count = 0
+  for (let bits = mask; bits > 0; bits &= bits - 1) count++
+  return count
+}
+
+const heldHotkeyProfile = computed<Profile | null>(() => {
+  const currentKmBox = kmBox.value
+  if (!currentKmBox || currentKmBox.buttons <= 0 || currentKmBox.age_ms > 1200) return null
+  let chosen: Profile | null = null
+  let bestBits = -1
+  for (const entry of profiles.value) {
+    if (!entry.enabled || entry.mask <= 0 || (currentKmBox.buttons & entry.mask) !== entry.mask) continue
+    const bits = bitCount(entry.mask)
+    if (bits > bestBits) {
+      chosen = entry
+      bestBits = bits
+    }
+  }
+  return chosen
+})
+
+const activePreviewProfile = computed<Profile | null>(() => {
+  if (dryRun.value.armed) {
+    if (!dryRun.value.active) return null
+    return profiles.value.find(entry => entry.id === dryRun.value.profile_id) ?? null
+  }
+  return heldHotkeyProfile.value
+})
+
+const previewDims = computed<[number, number] | null>(() => {
+  const item = candidate.value
+  if (item?.dimensions[0] && item.dimensions[1]) return item.dimensions
+  if (stream.value?.width && stream.value?.height) return [stream.value.width, stream.value.height]
+  return previewNaturalDims.value
+})
+
+const previewStageStyle = computed<Record<string, string> | undefined>(() => {
+  const dims = previewDims.value
+  if (!dims) return undefined
+  const [width, height] = dims
+  if (width <= 0 || height <= 0) return undefined
+  return {
+    aspectRatio: `${width} / ${height}`,
+    '--preview-ar': String(width / height),
+  }
+})
+
+const previewRangeOverlay = computed(() => {
+  if (!showPreviewRange.value || crosshairSampling.value || !previewImage.value) return null
+  const activeProfile = activePreviewProfile.value
+  if (!activeProfile) return null
+  const dims = previewDims.value
+  if (!dims) return null
+  const [width, height] = dims
+  if (width <= 0 || height <= 0) return null
+  const matchedCandidate = candidate.value && candidate.value.profile_id === activeProfile.id ? candidate.value : null
+  const [cx, cy] = matchedCandidate?.reference ?? [width * activeProfile.referenceX / 100, height * activeProfile.referenceY / 100]
+  const basePercent = activeProfile.dynamicRange !== undefined
+    ? Math.min(activeProfile.dynamicRange, activeProfile.rangePercent)
+    : activeProfile.rangePercent
+  const radius = matchedCandidate?.range_px ?? Math.min(width, height) * basePercent / 200
+  const maxRadius = activeProfile.dynamicRange !== undefined
+    ? Math.min(width, height) * activeProfile.rangePercent / 200
+    : null
+  const unit = Math.min(width, height)
+  return {
+    width,
+    height,
+    cx,
+    cy,
+    radius,
+    maxRadius: maxRadius !== null && maxRadius > radius + 0.5 ? maxRadius : null,
+    crossHalf: Math.max(4, unit * 0.015),
+    anchorRadius: Math.max(3, unit * 0.008),
+    anchor: matchedCandidate ? matchedCandidate.anchor : null,
+    profileName: activeProfile.name,
+    paused: !!dryRun.value.crosshair_paused,
+  }
+})
 let recentInference: { at: number; runs: number } | null = null
 let channel: Channel<WorkerEvent> | null = null
 let nextHealthLog = 0
@@ -291,6 +382,7 @@ function resetStreams() {
   streamLabel.value = '未连接 NDI'
   stream.value = null
   previewImage.value = ''
+  previewNaturalDims.value = null
   inference.value = null
   recentInference = null
 }
@@ -312,6 +404,7 @@ async function launch() {
   workerState.value = 'starting'
   previewRate.value = 0
   previewFrames.value = 0
+  lastPreviewRateLogged = 0
   if (!isTauri()) {
     workerState.value = 'failed'
     workerError.value = '请在 NDI Vision Control 桌面应用中打开此界面。'
@@ -381,6 +474,7 @@ async function loadModel() {
   inference.value = null
   recentInference = null
   previewImage.value = ''
+  previewNaturalDims.value = null
   const ok = await send({ cmd: 'model', model: modelRevision, provider, filename: selectedModel.value })
   if (!ok) {
     loadingModel.value = false
@@ -398,12 +492,21 @@ async function refreshModels() {
   }
 }
 
-async function setPreview(fps: number) {
+async function setPreview(fps: number, clearImage = true) {
   const previousRate = previewRate.value
-  previewImage.value = ''
+  if (clearImage || fps === 0) {
+    previewImage.value = ''
+    previewNaturalDims.value = null
+  }
   previewRate.value = fps
   const revision = ++previewRevision
-  const ok = await send({ cmd: 'preview', fps, preview: revision, raw: !!crosshairSampling.value })
+  const ok = await send({
+    cmd: 'preview',
+    fps,
+    preview: revision,
+    raw: !!crosshairSampling.value,
+    boxes: showPreviewBoxes.value,
+  })
   if (!ok && revision === previewRevision) previewRate.value = previousRate
   return ok
 }
@@ -707,6 +810,7 @@ function snapshotConfiguration(): Backup {
   return makeBackup(profiles.value, enabledClasses.value, selection.value, {
     boxAddress: boxAddress.value, boxPort: boxPort.value, boxUuid: boxUuid.value, monitorPort: monitorPort.value,
     engine: requestedEngine.value, model: selectedModel.value, source: preferredSource.value, preview: preferredPreview.value,
+    showRange: showPreviewRange.value, showBoxes: showPreviewBoxes.value,
     crosshair: crosshair.value,
   })
 }
@@ -751,6 +855,8 @@ async function applyConfiguration(serialized: string) {
   selectedModel.value = next.model
   preferredSource.value = next.source
   preferredPreview.value = next.preview
+  showPreviewRange.value = next.showRange ?? true
+  showPreviewBoxes.value = next.showBoxes ?? true
   crosshair.value = next.crosshair
   await nextTick()
   if (ready.value && !(await syncProfiles())) throw new Error(profileError.value)
@@ -912,6 +1018,7 @@ function readEvent(message: WorkerEvent) {
         inference.value = null
         recentInference = null
         previewImage.value = ''
+        previewNaturalDims.value = null
       } else {
         streamState.value = 'live'
         streamLabel.value = message.state === 'resumed' ? 'NDI 已恢复' : 'NDI 接收中'
@@ -926,6 +1033,7 @@ function readEvent(message: WorkerEvent) {
         inference.value = null
         recentInference = null
         previewImage.value = ''
+        previewNaturalDims.value = null
         addLog(message.error, 'error')
         break
       }
@@ -968,7 +1076,10 @@ function readEvent(message: WorkerEvent) {
         addLog(message.error, 'error')
         if (crosshairSampling.value) finishCrosshairSample(message.error)
       }
-      addLog(message.fps ? `预览开启 · 上限 ${message.fps} FPS` : '预览关闭')
+      if (message.fps !== lastPreviewRateLogged) {
+        lastPreviewRateLogged = message.fps
+        addLog(message.fps ? `预览开启 · 上限 ${message.fps} FPS` : '预览关闭')
+      }
       break
     case 'preview':
       if (previewRate.value && message.source === sourceRevision &&
@@ -1046,7 +1157,6 @@ function readEvent(message: WorkerEvent) {
         addLog(`Dry Run · ${message.active ? '热键满足' : '热键未触发'}${keys}${ages}`,
           'info', new Date(observation.at_ms))
       }
-      if (message.hold_confirmed && !previous.hold_confirmed) addLog('Dry Run · 设备 A 已确认当前热键处于按下状态')
       if (message.event_hold_age_ms != null && previous.event_hold_age_ms == null) addLog('Dry Run · 按上次按键事件保持候选，等待松键报文')
       if (message.candidate && (performance.now() >= nextCandidateLog || !previous.candidate ||
           previous.profile_id !== message.profile_id || previous.candidate.lock_id !== message.candidate.lock_id ||
@@ -1104,10 +1214,15 @@ watch([ready, () => JSON.stringify(crosshairCommand.value)], ([online, serialize
 })
 watch(startOnOpen, (enabled) => localStorage.setItem('vision-start-on-open', JSON.stringify(enabled)))
 
-watch([boxAddress, boxPort, boxUuid, monitorPort, requestedEngine, selectedModel, preferredSource, preferredPreview, crosshair], () => {
+watch([boxAddress, boxPort, boxUuid, monitorPort, requestedEngine, selectedModel, preferredSource, preferredPreview, showPreviewRange, showPreviewBoxes, crosshair], () => {
   localStorage.setItem(preferencesKey, JSON.stringify(snapshotConfiguration().preferences))
 }, { deep: true })
 watch(preferredPreview, (fps) => { if (previewRate.value) void setPreview(fps) })
+watch(showPreviewBoxes, () => {
+  if (ready.value && previewRate.value > 0 && !crosshairSampling.value) {
+    void setPreview(previewRate.value, false)
+  }
+})
 
 onMounted(() => { void launch() })
 onUnmounted(() => { pendingRealStart?.abort() })
@@ -1235,17 +1350,55 @@ onUnmounted(() => { pendingRealStart?.abort() })
                   <option v-for="rate in previewRates" :key="rate" :value="rate">{{ rate }} FPS</option>
                 </select>
               </div>
+              <div class="preview-overlay-bar" role="group" aria-label="NDI 预览叠加开关">
+                <label class="key-chip compact-chip" :class="{ down: showPreviewRange }"
+                  title="启用后，按住方案热键时在 NDI 预览画面上绘制当前有效识别范围">
+                  <input v-model="showPreviewRange" type="checkbox" />显示跟踪范围
+                </label>
+                <label class="key-chip compact-chip" :class="{ down: showPreviewBoxes }"
+                  title="在 NDI 预览画面上绘制识别框以及类别和置信度">
+                  <input v-model="showPreviewBoxes" type="checkbox" />显示预测框
+                </label>
+                <span class="hint preview-overlay-hint">
+                  <template v-if="crosshairSampling">取色中（已临时显示原始画面）</template>
+                  <template v-else-if="previewRangeOverlay">{{ previewRangeOverlay.profileName }} · 范围显示中</template>
+                  <template v-else-if="showPreviewRange">按住热键时显示跟踪范围</template>
+                  <template v-else-if="!showPreviewBoxes">仅显示原始 NDI 画面</template>
+                  <template v-else>已显示识别框与类别/置信度</template>
+                </span>
+              </div>
               <div v-if="crosshairSampling" class="sampling-banner" role="status">
                 <span>{{ crosshairSampleMessage || '请在下方 NDI 画面中直接点击准星像素（无框无叠加原始帧）。' }}</span>
                 <button type="button" class="button compact" @click="finishCrosshairSample('')">取消取色</button>
               </div>
               <div class="video-surface">
-                <button v-if="previewImage && crosshairSampling" class="color-sample-surface" type="button"
-                  :disabled="crosshairSampling.request !== null" aria-label="从 NDI 画面取色，键盘激活时取画面中心"
-                  @click="sampleFromPreview">
-                  <img :src="previewImage" alt="原始 NDI 画面预览" />
-                </button>
-                <img v-else-if="previewImage" :src="previewImage" alt="当前 NDI 推理预览" />
+                <div v-if="previewImage" class="preview-stage" :style="previewStageStyle">
+                  <button v-if="crosshairSampling" class="color-sample-surface" type="button"
+                    :disabled="crosshairSampling.request !== null" aria-label="从 NDI 画面取色，键盘激活时取画面中心"
+                    @click="sampleFromPreview">
+                    <img :src="previewImage" alt="原始 NDI 画面预览" @load="onPreviewImageLoad" />
+                  </button>
+                  <img v-else :src="previewImage" alt="当前 NDI 推理预览" @load="onPreviewImageLoad" />
+                  <svg v-if="previewRangeOverlay" class="preview-range-overlay" :class="{ paused: previewRangeOverlay.paused }"
+                    :viewBox="`0 0 ${previewRangeOverlay.width} ${previewRangeOverlay.height}`"
+                    preserveAspectRatio="none" aria-hidden="true">
+                    <circle v-if="previewRangeOverlay.maxRadius" class="preview-range-max"
+                      :cx="previewRangeOverlay.cx" :cy="previewRangeOverlay.cy" :r="previewRangeOverlay.maxRadius" />
+                    <circle class="preview-range-ring"
+                      :cx="previewRangeOverlay.cx" :cy="previewRangeOverlay.cy" :r="previewRangeOverlay.radius" />
+                    <line class="preview-range-cross"
+                      :x1="previewRangeOverlay.cx - previewRangeOverlay.crossHalf" :y1="previewRangeOverlay.cy"
+                      :x2="previewRangeOverlay.cx + previewRangeOverlay.crossHalf" :y2="previewRangeOverlay.cy" />
+                    <line class="preview-range-cross"
+                      :x1="previewRangeOverlay.cx" :y1="previewRangeOverlay.cy - previewRangeOverlay.crossHalf"
+                      :x2="previewRangeOverlay.cx" :y2="previewRangeOverlay.cy + previewRangeOverlay.crossHalf" />
+                    <circle v-if="previewRangeOverlay.anchor" class="preview-range-anchor"
+                      :cx="previewRangeOverlay.anchor[0]" :cy="previewRangeOverlay.anchor[1]" :r="previewRangeOverlay.anchorRadius" />
+                  </svg>
+                  <span v-if="previewRangeOverlay" class="preview-range-badge" :class="{ paused: previewRangeOverlay.paused }">
+                    {{ previewRangeOverlay.profileName }} · 半径 {{ Math.round(previewRangeOverlay.radius) }} px{{ previewRangeOverlay.paused ? '（准星暂停）' : '' }}
+                  </span>
+                </div>
                 <p v-else>{{ previewRate ? '等待预览画面…' : '预览已关闭（右上角可开启实时监控，不开启也不影响后台推理）' }}</p>
               </div>
               <dl class="metrics-grid">
@@ -1278,7 +1431,6 @@ onUnmounted(() => { pendingRealStart?.abort() })
                 </div>
                 <p v-if="xyStatus" class="status" :class="{ fault: xyRecoveryPending }" role="status">{{ xyStatus }}</p>
                 <p class="status">准星门控 · {{ crosshairStatus }}</p>
-                <p v-if="dryRun.hold_confirmed" class="status">设备 A 持键确认有效</p>
                 <p v-if="dryRun.event_hold_age_ms != null" class="status">按上次事件保持 · 距按键报文 {{ (dryRun.event_hold_age_ms / 1000).toFixed(1) }} 秒</p>
               </div>
 
@@ -1471,20 +1623,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
             </dl>
           </details>
 
-          <details v-if="!holdDiagnostics" class="inspector">
-            <summary>设备 A 按键确认链路（可选）</summary>
-            <div class="stack">
-              <label>配对信息<input v-model.trim="inputPairing" type="password" autocomplete="off" /></label>
-              <div class="button-group">
-                <button class="button compact" type="button" :disabled="!kmBox?.monitoring || !inputPairing"
-                  @click="monitor({ cmd: 'confirm_input', pairing: inputPairing })">开始确认</button>
-                <button class="button compact" type="button" :disabled="!kmBox?.connected"
-                  @click="monitor({ cmd: 'stop_confirmation' })">停止确认</button>
-              </div>
-              <p class="hint">在设备 A 运行同包 VisionButtonStatus.exe。确认链路仅延续已触发的按住式 Dry Run。</p>
-            </div>
-          </details>
-          <p v-else class="hint">五键以有效物理报文为准。超过 1200 ms 后状态未知，Dry Run 锁止。</p>
+          <p v-if="holdDiagnostics" class="hint">五键以有效物理报文为准。超过 1200 ms 后状态未知，Dry Run 锁止。</p>
         </section>
 
         <section class="card">

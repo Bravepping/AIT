@@ -8,7 +8,6 @@ use std::{
 };
 
 const BUTTON_TIMEOUT: Duration = Duration::from_millis(1200);
-const CONFIRMATION_TIMEOUT_MS: u64 = 150;
 const LINK_CONFIRMATION_TIMEOUT_MS: u64 = 1200;
 pub(crate) const FRAME_TIMEOUT_MS: u64 = 150;
 
@@ -538,8 +537,6 @@ pub struct AutomationController<D = DryRunDriver> {
     buttons: u8,
     report_at: Option<Instant>,
     physical_report: Option<(u64, u64)>,
-    confirmation: Option<(u8, u64)>,
-    confirmation_used: bool,
     link_at: u64,
     source: u32,
     source_name: String,
@@ -573,7 +570,7 @@ impl<D: KmBoxDriver> AutomationController<D> {
     pub(crate) fn with_driver(driver: D) -> Self {
         Self { bindings: Vec::new(), state: AutomationState::Idle, auto_preview_pending: true, real: None, rearm_after_release: None,
             reason: "等待实时状态", active: None,
-            buttons: 0, report_at: None, physical_report: None, confirmation: None, confirmation_used: false,
+            buttons: 0, report_at: None, physical_report: None,
             link_at: 0, source: 0, source_name: String::new(), device: String::new(), model: 0, stream_live: false, video_at: None,
             model_ready: false, frame: None, crosshair: CrosshairGate::default(),
             lock: TargetLock::default(), smoothing: Smoothing::default(),
@@ -645,7 +642,6 @@ impl<D: KmBoxDriver> AutomationController<D> {
         }
         self.active = None;
         self.crosshair.reset();
-        self.confirmation_used = false;
         self.clear_target();
     }
 
@@ -746,9 +742,6 @@ impl<D: KmBoxDriver> AutomationController<D> {
         if self.real_requested() && !recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS) {
             return Some("KMBox 连接应答已过期");
         }
-        if self.confirmation_used && !self.confirmed_hold() {
-            return Some("设备 A 持键确认或 KMBox 连接应答已过期");
-        }
         if self.report_at.is_none_or(|at| at.elapsed() > BUTTON_TIMEOUT) && !self.allows_report_gap() {
             return Some("等待新鲜的 KMBox 物理按键报文");
         }
@@ -843,13 +836,6 @@ impl<D: KmBoxDriver> AutomationController<D> {
             .map(|binding| binding.profile.mask)
     }
 
-    fn confirmed_hold(&self) -> bool {
-        self.confirmation_used && recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS) &&
-            self.confirmation.zip(self.held_mask()).is_some_and(|((buttons, at), mask)| {
-                recent(at, CONFIRMATION_TIMEOUT_MS) && buttons & mask == mask
-            })
-    }
-
     fn event_preview(&self) -> bool {
         !cfg!(feature = "kmbox-hold-diagnostics") && self.real.is_none()
             && self.active.is_some_and(|i| self.bindings[i].profile.event_preview && !self.bindings[i].profile.toggle)
@@ -867,49 +853,11 @@ impl<D: KmBoxDriver> AutomationController<D> {
         if self.real.is_some() {
             return self.active.is_none() || recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS);
         }
-        self.confirmed_hold() || (recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS) && (
+        recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS) && (
             self.event_preview()
                 || self.active.is_some_and(|index| !self.bindings[index].profile.toggle)
                 || (self.active.is_none() && self.has_event_preview())
-        ))
-    }
-
-    pub fn confirmation_changed(&mut self) -> Value {
-        self.confirmation = None;
-        self.disarm("设备 A 按键确认已更改，请手动启用 Dry Run")
-    }
-
-    pub fn confirm_buttons(&mut self, event: &Value) -> Option<Value> {
-        if cfg!(feature = "kmbox-hold-diagnostics") || self.real.is_some() || self.event_preview() { return None; }
-        let at = event["at_ms"].as_u64().unwrap_or_default();
-        if at == 0 {
-            self.confirmation = None;
-            return self.tick();
-        }
-        let mask = event["mask"].as_u64().filter(|mask| *mask < 32)? as u8;
-        if !recent(at, CONFIRMATION_TIMEOUT_MS) || self.confirmation.is_some_and(|(_, last)| at <= last) {
-            return None;
-        }
-        if self.confirmation_used && !self.confirmed_hold() {
-            return Some(self.stop(AutomationState::Fault, "设备 A 持键确认或 KMBox 连接应答已过期"));
-        }
-        self.confirmation = Some((mask, at));
-        let held = self.held_mask()?;
-        if mask & held == held && recent(self.link_at, LINK_CONFIRMATION_TIMEOUT_MS)
-            && self.report_at.is_some_and(|report| report.elapsed() <= BUTTON_TIMEOUT)
-        {
-            let newly_confirmed = !self.confirmation_used;
-            self.confirmation_used = true;
-            if newly_confirmed {
-                return Some(self.snapshot());
-            }
-        } else if self.confirmation_used && mask & held != held {
-            self.reset_activation();
-            self.follow();
-            self.reason = "设备 A 已确认热键释放，已清除候选位移";
-            return Some(self.snapshot());
-        }
-        None
+        )
     }
 
     pub fn buttons(&mut self, event: &Value) -> Option<Value> {
@@ -982,7 +930,6 @@ impl<D: KmBoxDriver> AutomationController<D> {
         self.clear_target();
         self.crosshair.reset();
         self.active = next;
-        self.confirmation_used = false;
         self.follow();
         Some(self.snapshot())
     }
@@ -1241,7 +1188,6 @@ impl<D: KmBoxDriver> AutomationController<D> {
                    "button_report":self.physical_report.map(|(count, _)| count),
                    "video_age_ms":self.video_at.and_then(|time| at.checked_sub(time)),
                    "inference_age_ms":self.frame.as_ref().and_then(|frame| at.checked_sub(frame.frame_at))},
-               "hold_confirmed":self.confirmed_hold(),
                "event_hold_age_ms":self.report_at.filter(|at| self.event_preview() && at.elapsed() > BUTTON_TIMEOUT)
                    .map(|at| at.elapsed().as_millis() as u64)})
     }

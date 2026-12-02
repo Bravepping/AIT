@@ -78,20 +78,10 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $monitor = Join-Path $stage 'VisionKmMonitor.exe'
 $compilerArgs = @('/nologo','/platform:x64','/target:exe','/optimize+','/warnaserror+','/codepage:65001',
     $(if ($AutoTracking) { '/define:KMBOX_AUTO_TRACKING' } else { '/define:KMBOX_READONLY' }),'/r:System.Web.Extensions.dll',"/out:$monitor",
-    (Join-Path $app 'sidecar/Monitor.cs'), (Join-Path $app 'sidecar/ButtonConfirmation.cs'),
-    (Join-Path $root 'apps/hardware-check/KmBox.cs'))
+    (Join-Path $app 'sidecar/Monitor.cs'), (Join-Path $root 'apps/hardware-check/KmBox.cs'))
 & $compiler @compilerArgs
 if ($LASTEXITCODE -ne 0) { throw 'KMBox monitor build failed' }
 $binaries = @((Join-Path $stage 'VisionStudio.exe'), $monitor)
-if (!$KmHoldDiagnostics) {
-    $confirmation = Join-Path $stage 'VisionButtonStatus.exe'
-    $confirmationArgs = @('/nologo','/platform:x64','/target:winexe','/optimize+','/warnaserror+','/codepage:65001',
-        '/r:System.Windows.Forms.dll','/r:System.Drawing.dll',"/out:$confirmation",
-        (Join-Path $app 'sidecar/ButtonStatusApp.cs'), (Join-Path $app 'sidecar/ButtonConfirmation.cs'))
-    & $compiler @confirmationArgs
-    if ($LASTEXITCODE -ne 0) { throw 'Device A button confirmation build failed' }
-    $binaries += $confirmation
-}
 if ($KmCalibration) {
     $calibration = Join-Path $stage 'VisionKmCalibration.exe'
     $hardware = Join-Path $root 'apps/hardware-check'

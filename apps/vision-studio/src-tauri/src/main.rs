@@ -34,13 +34,22 @@ enum Provider {
     TensorRtForRtx,
 }
 
+fn default_true() -> bool { true }
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum WorkerCommand {
     Discover,
     Stream { source: u32, name: String, url: String },
     Model { model: u32, provider: Provider, filename: Option<String> },
-    Preview { fps: u8, preview: u32, #[serde(default)] raw: bool },
+    Preview {
+        fps: u8,
+        preview: u32,
+        #[serde(default)]
+        raw: bool,
+        #[serde(default = "default_true")]
+        boxes: bool,
+    },
     Crosshair { #[serde(flatten)] config: CrosshairConfig },
     SamplePixel { sample: u32, x_norm: f64, y_norm: f64 },
     CudaCheck,
@@ -335,18 +344,13 @@ enum MonitorCommand {
     StopMonitor,
     TraceWire,
     Disconnect,
-    ConfirmInput { pairing: String },
-    StopConfirmation,
 }
 
 #[tauri::command]
 fn send_monitor(app: AppHandle, state: State<MonitorState>, dry_run: State<DryRunState>, command: MonitorCommand) -> Result<(), String> {
     let mut session = state.0.lock().map_err(|error| error.to_string())?;
     if session.acceptance_running()? { return Err("请先关闭实体鼠标验收窗口，再连接主程序的只读监控".into()); }
-    if matches!(&command, MonitorCommand::ConfirmInput { .. } | MonitorCommand::StopConfirmation) {
-        if cfg!(feature = "kmbox-hold-diagnostics") { return Err("本测试包只使用 KMBox NET 原始五键报文".into()); }
-        dry_run.update(AutomationController::confirmation_changed);
-    } else if let MonitorCommand::Connect { uuid, .. } = &command {
+    if let MonitorCommand::Connect { uuid, .. } = &command {
         let normalized = uuid.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_uppercase();
         if let Ok(mut gate) = dry_run.gate.lock() {
             gate.movement.driver.can_connect(&normalized)?;
@@ -383,13 +387,6 @@ fn send_monitor(app: AppHandle, state: State<MonitorState>, dry_run: State<DryRu
                 let Ok(line) = line else { break };
                 let Ok(event) = serde_json::from_slice::<Value>(&line) else { continue };
                 if generation.load(Ordering::SeqCst) != current { return; }
-                if event["kind"] == "kmbox_confirmation" {
-                    if let Ok(mut gate) = safety.gate.lock() {
-                        if generation.load(Ordering::SeqCst) != current { return; }
-                        if let Some(update) = gate.confirm_buttons(&event) { safety.event(update); }
-                    }
-                    continue;
-                }
                 if event["kind"] == "kmbox" {
                     if let Ok(mut gate) = safety.gate.lock() {
                         if generation.load(Ordering::SeqCst) != current { return; }

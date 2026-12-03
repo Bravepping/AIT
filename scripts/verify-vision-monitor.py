@@ -160,8 +160,8 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                     event = wait(lambda item: item.get("kind") == "move_status" and item["id"] == command_id)
                     assert event["status"] == expected, event
 
-                def auto_intent(command_id, held, *, lifetime=45, mask=3):
-                    send("relative_move", dx=1, dy=-1, id=command_id,
+                def auto_intent(command_id, held, *, lifetime=45, mask=3, dx=1, dy=-1):
+                    send("relative_move", dx=dx, dy=dy, id=command_id,
                          expires_at_ms=time.time_ns() // 1_000_000 + lifetime, hold_mask=mask,
                          report=held["reports"], report_at_ms=held["report_at_ms"])
 
@@ -349,6 +349,11 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
                         auto_intent(13, held, mask=8)
                         assert moves.get(timeout=2) == expected
                         status(13, "acknowledged")
+                        auto_intent(14, held, mask=8, dx=180, dy=-120)
+                        snap_expected = bytearray(56)
+                        struct.pack_into("<ii", snap_expected, 4, 180, -120)
+                        assert moves.get(timeout=2) == snap_expected
+                        status(14, "acknowledged")
                         keys(1, idle=True)
                         assert mask_commands.empty()
                         assert axes_status("restored")["xy_status"] == "restored"
@@ -423,7 +428,7 @@ def verify(executable, output, controller=None, auto_tracking=False, hold_diagno
         expected_commands.add(0x23234343)
     if auto_tracking or controller:
         expected_commands.add(0xaede7345)
-        assert commands.count(0xaede7345) == (6 if auto_tracking else 1)
+        assert commands.count(0xaede7345) == (7 if auto_tracking else 1)
     assert set(commands) == expected_commands, commands
     result = {"status": "PASS", "input": "simulated UDP device", "physical_keys": 5,
               "stale_report_locks": True, "move_rejected": True,

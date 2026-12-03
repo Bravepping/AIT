@@ -53,6 +53,8 @@ export type Profile = {
   dynamicRange?: number
   maskAxes: boolean
   useCrosshairCheck: boolean
+  instantLock: boolean
+  snapCooldownMs: number
   motion: { algorithm: 'p' | 'pd'; derivativeMs: [number, number]; predictionMs: number; slowRadiusPx: number; adaptive: boolean;
     acquisitionGain: number; transitionPx: number }
 }
@@ -68,6 +70,8 @@ export const newProfile = (id: number): Profile => ({
   lostWaitMs: 120,
   maskAxes: true,
   useCrosshairCheck: false,
+  instantLock: false,
+  snapCooldownMs: 35,
   motion: { algorithm: 'pd', derivativeMs: [16, 16], predictionMs: 0, slowRadiusPx: 40, adaptive: true,
     acquisitionGain: 2.5, transitionPx: 24 },
 })
@@ -88,9 +92,10 @@ export function migrateProfile(entry: Profile): Profile {
   const defaults = newProfile(entry.id)
   return { ...defaults, ...entry, lostWaitMs: entry.lostWaitMs ?? 0,
     maskAxes: entry.maskAxes ?? true, useCrosshairCheck: entry.useCrosshairCheck ?? false,
+    instantLock: entry.instantLock ?? false, snapCooldownMs: entry.snapCooldownMs ?? 35,
     motion: { ...defaults.motion, ...entry.motion },
     classRules: { ...defaults.classRules, ...entry.classRules },
-    maxStep: Math.min(24, Math.max(1, Number(entry.maxStep) || 24)) }
+    maxStep: Math.min(2048, Math.max(1, Number(entry.maxStep) || 24)) }
 }
 
 export function makeBackup(profiles: Profile[], enabledClasses: number[], selection: number, preferences: Preferences): Backup {
@@ -155,13 +160,16 @@ export function parseBackup(serialized: string): Backup {
     const numbers = [migrated.confidence, migrated.anchorX, migrated.anchorY, migrated.rangePercent,
       migrated.gainX, migrated.gainY, migrated.deadZonePx, migrated.smoothHalfLifeMs, migrated.switchConfirmFrames,
       migrated.maxSpeed, migrated.acceleration, migrated.referenceX, migrated.referenceY, migrated.lostWaitMs,
-      migrated.motion.predictionMs, migrated.motion.slowRadiusPx, migrated.motion.acquisitionGain, migrated.motion.transitionPx]
-    if (!numbers.every(finite) || (entry.maxStep !== undefined && !integer(entry.maxStep, 1, 24)) ||
+      migrated.snapCooldownMs, migrated.motion.predictionMs, migrated.motion.slowRadiusPx, migrated.motion.acquisitionGain,
+      migrated.motion.transitionPx]
+    if (!numbers.every(finite) || (entry.maxStep !== undefined && !integer(entry.maxStep, 1, 2048)) ||
+      !integer(migrated.snapCooldownMs, 0, 150) ||
       !integer(migrated.single, 0, 6) || !Array.isArray(migrated.classes) || !migrated.classes.every((v) => integer(v, 0, 6)) ||
       !pair(migrated.trackingGain, finite) || !pair(migrated.motion.derivativeMs, finite) ||
       !['p', 'pd'].includes(migrated.motion.algorithm) || typeof migrated.motion.adaptive !== 'boolean' ||
       [migrated.invertX, migrated.invertY].some((v) => typeof v !== 'boolean') ||
       typeof migrated.maskAxes !== 'boolean' || typeof migrated.useCrosshairCheck !== 'boolean' ||
+      typeof migrated.instantLock !== 'boolean' ||
       (migrated.eventPreview !== undefined && typeof migrated.eventPreview !== 'boolean') ||
       (migrated.dynamicRange !== undefined && !finite(migrated.dynamicRange)) ||
       (migrated.deadZoneAxes !== undefined && !pair(migrated.deadZoneAxes, finite))) throw new Error('方案参数格式有误')

@@ -1,4 +1,4 @@
-use crate::movement::{Dispatcher, DryRunDriver, HeldInput, KmBoxDriver, MotionConfig, MotionPhase, Smoothing, KMBOX_AXIS_LIMIT};
+use crate::movement::{Dispatcher, DryRunDriver, HeldInput, KmBoxDriver, MotionConfig, MotionPhase, Smoothing, KMBOX_AXIS_LIMIT, KMBOX_SNAP_LIMIT};
 use crate::tracking::{Observation, Tracker};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,6 +12,7 @@ const LINK_CONFIRMATION_TIMEOUT_MS: u64 = 1200;
 pub(crate) const FRAME_TIMEOUT_MS: u64 = 150;
 
 fn default_mask_axes() -> bool { true }
+fn default_snap_cooldown_ms() -> u64 { 35 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +61,10 @@ pub struct Profile {
     mask_axes: bool,
     #[serde(default)]
     use_crosshair_check: bool,
+    #[serde(default)]
+    instant_lock: bool,
+    #[serde(default = "default_snap_cooldown_ms")]
+    snap_cooldown_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -89,12 +94,16 @@ impl Default for Profile {
             switch_confirm_frames: 2, per_class: BTreeMap::new(), dead_zone_axes: None,
             max_speed: 480, acceleration: 4000, tracking_gain: [0.35, 0.35], calibration_site: None,
             motion: MotionConfig::default(), lost_wait_ms: 0, dynamic_range_percent: None, mask_axes: true,
-            use_crosshair_check: false,
+            use_crosshair_check: false, instant_lock: false, snap_cooldown_ms: default_snap_cooldown_ms(),
         }
     }
 }
 
 impl Profile {
+    fn effective_max_step(&self) -> i32 {
+        self.max_step.clamp(1, if self.instant_lock { KMBOX_SNAP_LIMIT } else { KMBOX_AXIS_LIMIT })
+    }
+
     fn reference_pct(&self) -> [f64; 2] {
         [self.reference_x.unwrap_or(50.0), self.reference_y.unwrap_or(50.0)]
     }
@@ -114,9 +123,9 @@ impl Profile {
             return Err(format!("{}：置信度 55–100%，中心偏移 ±50%，有效半径 1–100%", self.name));
         }
         if !(0.01..=10.0).contains(&self.gain_x) || !(0.01..=10.0).contains(&self.gain_y)
-            || !(1..=KMBOX_AXIS_LIMIT).contains(&self.max_step)
+            || !(1..=KMBOX_SNAP_LIMIT).contains(&self.max_step)
         {
-            return Err("位移比例须在 0.01–10，单轴上限须在 1–24".into());
+            return Err("位移比例须在 0.01–10，单轴上限须在 1–2048".into());
         }
         if !(1..=8).contains(&self.switch_confirm_frames) || !(0.0..=96.0).contains(&self.dead_zone_px)
             || !(0.0..=150.0).contains(&self.smooth_half_life_ms)
@@ -134,10 +143,10 @@ impl Profile {
         {
             return Err("请检查类别阈值、轴向死区、速度和加速度".into());
         }
-        if !self.motion.validate() || self.lost_wait_ms > 500
+        if !self.motion.validate() || self.snap_cooldown_ms > 150 || self.lost_wait_ms > 500
             || self.dynamic_range_percent.is_some_and(|radius| !(1.0..=self.range_percent).contains(&radius))
         {
-            return Err("请检查跟随算法参数、丢失等待（0–500 ms）和动态起始半径".into());
+            return Err("请检查跟随算法参数、一帧定位冷却（0–150 ms）、丢失等待（0–500 ms）和动态起始半径".into());
         }
         Ok(())
     }
@@ -413,6 +422,18 @@ impl Frame {
         }).collect();
         let geometry: Vec<_> = observations.iter().map(|item| item.observation).collect();
         let tracks = lock.tracker.update(&geometry, self.sequence, self.frame_at);
+        if profile.instant_lock
+            && lock.incumbent.is_some_and(|(incumbent, _, _)| !tracks.iter().any(|track| track.id == incumbent))
+            && !observations.is_empty()
+        {
+            // A large single-frame snap can shift the viewport beyond tracker association distance.
+            // Release the vanished incumbent immediately so re-locking does not stall for lost_wait_ms.
+            lock.incumbent = None;
+            lock.missing = false;
+            lock.waiting = false;
+            lock.challenger = None;
+            lock.motion_phase = None;
+        }
         let selected = observations.into_iter().zip(tracks.iter().copied()).filter_map(|(observation, track)| {
             let radius = if let Some((incumbent, _, _)) = lock.incumbent {
                 if track.id != incumbent { return None; }
@@ -462,13 +483,21 @@ impl Frame {
         let selected_at = Instant::now();
         let offset = [anchor[0] - reference[0], anchor[1] - reference[1]];
         let distance = offset[0].hypot(offset[1]);
-        let phase = dual_stage.then(|| profile.motion.phase(lock.motion_phase, distance));
+        let staged = dual_stage || profile.instant_lock;
+        let phase = staged.then(|| profile.motion.phase(lock.motion_phase, distance));
         if phase != lock.motion_phase { smoothing.reset(); }
         lock.motion_phase = phase;
-        let (motion, boost, half_life_ms) = if phase == Some(MotionPhase::Acquisition) {
+        let instant_snap = profile.instant_lock && phase == Some(MotionPhase::Acquisition);
+        let (motion, boost, half_life_ms) = if instant_snap {
+            smoothing.reset();
+            let (motion, boost) = profile.motion.for_instant_acquisition();
+            (motion, boost, 0.0)
+        } else if phase == Some(MotionPhase::Acquisition) {
             let (motion, boost) = profile.motion.for_acquisition(distance);
             (motion, boost, profile.smooth_half_life_ms.min(4.0))
-        } else { (profile.motion, 1.0, profile.smooth_half_life_ms) };
+        } else {
+            (profile.motion, 1.0, profile.smooth_half_life_ms)
+        };
         let gain = if dual_stage { profile.tracking_gain } else { [1.0; 2] };
         let scale = [profile.gain_x * gain[0] * boost * if profile.invert_x { -1.0 } else { 1.0 },
                      profile.gain_y * gain[1] * boost * if profile.invert_y { -1.0 } else { 1.0 }];
@@ -476,9 +505,10 @@ impl Frame {
             if offset[axis].abs() <= zones[axis] { 0.0 } else { offset[axis] }
         }));
         let radial = if profile.dead_zone_axes.is_some() { 0.0 } else { profile.dead_zone_px };
+        let limit = profile.effective_max_step();
         let relative_f64 = smoothing.controlled_f64(adjusted, track.velocity, scale, radial,
-            half_life_ms, profile.max_step, self.frame_at, &motion);
-        let limit = profile.max_step.clamp(1, KMBOX_AXIS_LIMIT);
+            half_life_ms, limit, self.frame_at, &motion);
+        if instant_snap { smoothing.reset(); }
         let relative = relative_f64.map(|axis| (axis.round() as i32).clamp(-limit, limit));
         let computed_at_ms = now_ms();
         Some(Candidate {
@@ -648,6 +678,7 @@ impl<D: KmBoxDriver> AutomationController<D> {
     fn clear_target(&mut self) {
         self.lock = TargetLock::default();
         self.smoothing.reset();
+        self.movement.reset_snap();
         self.clear_candidate();
     }
 
@@ -1054,10 +1085,16 @@ impl<D: KmBoxDriver> AutomationController<D> {
                     return;
                 }
                 let maximum = binding.profile.max_speed;
-                let speed = if intent.control_phase == Some(MotionPhase::Acquisition) { maximum }
-                    else { binding.profile.motion.speed(intent.offset[0].hypot(intent.offset[1]), maximum) };
-                self.movement.offer_live(timestamp, intent.sequence, intent.relative_f64, Instant::now(), held,
-                    speed, binding.profile.acceleration, (intent.lock_id, intent.class));
+                if binding.profile.instant_lock && intent.control_phase == Some(MotionPhase::Acquisition) {
+                    self.movement.offer_snap(timestamp, intent.sequence, intent.relative_f64, Instant::now(), held,
+                        maximum, binding.profile.acceleration, (intent.lock_id, intent.class),
+                        binding.profile.effective_max_step(), binding.profile.snap_cooldown_ms);
+                } else {
+                    let speed = if intent.control_phase == Some(MotionPhase::Acquisition) { maximum }
+                        else { binding.profile.motion.speed(intent.offset[0].hypot(intent.offset[1]), maximum) };
+                    self.movement.offer_live(timestamp, intent.sequence, intent.relative_f64, Instant::now(), held,
+                        speed, binding.profile.acceleration, (intent.lock_id, intent.class));
+                }
             } else if !self.event_preview() {
                 self.movement.offer(timestamp, intent.sequence, intent.relative, Instant::now(), held);
             }
@@ -1081,6 +1118,35 @@ impl<D: KmBoxDriver> AutomationController<D> {
             self.clear_candidate();
             self.state = AutomationState::Armed;
         }
+    }
+
+    pub fn wants_immediate_dispatch(&self) -> bool {
+        self.state == AutomationState::Running
+            && self.active.and_then(|index| self.bindings.get(index))
+                .is_some_and(|binding| binding.profile.instant_lock)
+            && self.movement.has_pending()
+    }
+
+    pub fn dispatch_live_now(&mut self) -> Option<Value> {
+        if self.state != AutomationState::Running {
+            return None;
+        }
+        if let Err(reason) = self.movement.dispatch(Instant::now()) {
+            return Some(self.stop(AutomationState::Fault, reason));
+        }
+        None
+    }
+
+    pub fn on_takeover_acknowledged(&mut self) -> Option<Value> {
+        if !self.armed() || self.active.is_none() {
+            return None;
+        }
+        let previous = (self.state, self.reason);
+        self.follow();
+        if let Some(fault) = self.dispatch_live_now() {
+            return Some(fault);
+        }
+        (previous != (self.state, self.reason)).then(|| self.snapshot())
     }
 
     pub fn worker(&mut self, event: &Value) -> Option<Value> {
@@ -1386,5 +1452,38 @@ mod tracking_tests {
         let expanded = select(4, 348.0).unwrap();
         assert_eq!(expanded.track_id, start.track_id);
         assert!(expanded.range_px > 28.0 && expanded.range_px <= 160.0);
+    }
+
+    #[test]
+    fn instant_lock_snaps_without_24_cap_and_recovers_broken_track_without_wait() {
+        let profile = serde_json::from_value(json!({
+            "enabled_classes":[0],
+            "instant_lock":true,
+            "snap_cooldown_ms":35,
+            "max_step":400,
+            "lost_wait_ms":120,
+            "switch_confirm_frames":2,
+            "gain_x":1.0,
+            "gain_y":1.0,
+            "smooth_half_life_ms":12.0,
+            "motion":{"algorithm":"pd","transition_px":12,"slow_radius_px":40,"adaptive":true,
+                "derivative_ms":[16,16],"acquisition_gain":2.0}
+        })).unwrap();
+        let (mut lock, mut smoothing) = (TargetLock::default(), Smoothing::default());
+        let mut select = |sequence, x| {
+            Frame { source: 1, model: 1, frame_at: sequence * 5, sequence, width: 640, height: 640,
+                boxes: vec![detection(x, 0.0)], crosshair: None }
+                .select_with_motion(&profile, &mut lock, &mut smoothing, true, None).unwrap()
+        };
+        let snap = select(1, 500.0);
+        assert_eq!(snap.control_phase, Some(MotionPhase::Acquisition));
+        assert_eq!(snap.relative, [360, 0]);
+
+        // After the snap shifts the target onto the crosshair, Tracker assigns a new ID.
+        // Instant lock must immediately hand off to fine tracking without a lost_wait stall.
+        let settled = select(2, 324.0);
+        assert_ne!(settled.track_id, snap.track_id);
+        assert_eq!(settled.control_phase, Some(MotionPhase::Tracking));
+        assert!(settled.relative[0] >= 0 && settled.relative[0] <= KMBOX_AXIS_LIMIT);
     }
 }

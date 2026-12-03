@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{io::{self, Write}, process::ChildStdin, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 pub const KMBOX_AXIS_LIMIT: i32 = 24;
+pub const KMBOX_SNAP_LIMIT: i32 = 2048;
 const COMMAND_TTL: Duration = Duration::from_millis(45);
 pub const DISPATCH_INTERVAL: Duration = Duration::from_millis(17);
 
@@ -255,6 +256,7 @@ struct PendingMove {
     expires_at_ms: u64,
     held: Option<HeldInput>,
     limits: Option<(u16, u16)>,
+    snap: Option<u64>,
     target: Option<(u64, u16, u64)>,
 }
 
@@ -262,6 +264,7 @@ pub struct Dispatcher<D> {
     pub(crate) driver: D,
     pending: Option<PendingMove>,
     last: Option<(Instant, u64)>,
+    last_snap: Option<Instant>,
     pub(crate) submitted: u64,
     pub(crate) expired: u64,
     pub(crate) last_queue_ms: Option<f64>,
@@ -271,24 +274,42 @@ pub struct Dispatcher<D> {
 
 impl<D: KmBoxDriver> Dispatcher<D> {
     pub fn new(driver: D) -> Self {
-        Self { driver, pending: None, last: None, submitted: 0, expired: 0,
+        Self { driver, pending: None, last: None, last_snap: None, submitted: 0, expired: 0,
             last_queue_ms: None, live_rate: [0.0; 2], live_fraction: [0.0; 2] }
     }
 
     pub fn offer(&mut self, frame_at: u64, sequence: u64, [dx, dy]: [i32; 2], now: Instant, held: Option<HeldInput>) {
-        let within_limit = |value: i32| value.clamp(-KMBOX_AXIS_LIMIT, KMBOX_AXIS_LIMIT);
+        let within_limit = |value: i32| value.clamp(-KMBOX_SNAP_LIMIT, KMBOX_SNAP_LIMIT);
         self.pending = (dx != 0 || dy != 0).then_some(PendingMove { frame_at, sequence,
             movement: RelativeMove { dx: within_limit(dx), dy: within_limit(dy) }, precise: None,
-            created: now, held, limits: None, target: None,
+            created: now, held, limits: None, snap: None, target: None,
             expires_at_ms: (now_ms() + COMMAND_TTL.as_millis() as u64).min(frame_at + FRAME_TIMEOUT_MS) });
     }
 
-    pub fn offer_live(&mut self, frame_at: u64, sequence: u64, relative: [f64; 2], now: Instant,
-        held: Option<HeldInput>, speed: u16, acceleration: u16, target: (u64, u16)) {
-        let limit = f64::from(KMBOX_AXIS_LIMIT);
+    pub fn in_snap_cooldown(&self, now: Instant, cooldown_ms: u64) -> bool {
+        cooldown_ms > 0
+            && self.last_snap.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(cooldown_ms))
+    }
+
+    pub fn reset_snap(&mut self) {
+        self.last_snap = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_live(&mut self, frame_at: u64, sequence: u64, relative: [f64; 2], now: Instant,
+        held: Option<HeldInput>, speed: u16, acceleration: u16, target: (u64, u16), max_limit: i32, snap: Option<u64>) {
+        if snap.is_some_and(|cooldown_ms| self.in_snap_cooldown(now, cooldown_ms)) {
+            self.pending = None;
+            return;
+        }
+        let limit = f64::from(max_limit.clamp(1, KMBOX_SNAP_LIMIT));
         let clamped = relative.map(|axis| axis.clamp(-limit, limit));
         if clamped[0] != 0.0 || clamped[1] != 0.0 {
             let rounded = clamped.map(|axis| axis.round() as i32);
+            if snap.is_some() && rounded == [0, 0] {
+                self.pending = None;
+                return;
+            }
             self.pending = Some(PendingMove {
                 frame_at,
                 sequence,
@@ -297,6 +318,7 @@ impl<D: KmBoxDriver> Dispatcher<D> {
                 created: now,
                 held,
                 limits: Some((speed, acceleration)),
+                snap,
                 target: Some((target.0, target.1, frame_at)),
                 expires_at_ms: (now_ms() + COMMAND_TTL.as_millis() as u64).min(frame_at + FRAME_TIMEOUT_MS),
             });
@@ -305,6 +327,17 @@ impl<D: KmBoxDriver> Dispatcher<D> {
             self.live_rate = [0.0; 2];
             self.live_fraction = [0.0; 2];
         }
+    }
+
+    pub fn offer_live(&mut self, frame_at: u64, sequence: u64, relative: [f64; 2], now: Instant,
+        held: Option<HeldInput>, speed: u16, acceleration: u16, target: (u64, u16)) {
+        self.queue_live(frame_at, sequence, relative, now, held, speed, acceleration, target, KMBOX_AXIS_LIMIT, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn offer_snap(&mut self, frame_at: u64, sequence: u64, relative: [f64; 2], now: Instant,
+        held: Option<HeldInput>, speed: u16, acceleration: u16, target: (u64, u16), max_step: i32, cooldown_ms: u64) {
+        self.queue_live(frame_at, sequence, relative, now, held, speed, acceleration, target, max_step, Some(cooldown_ms));
     }
 
     pub fn clear(&mut self) {
@@ -319,6 +352,7 @@ impl<D: KmBoxDriver> Dispatcher<D> {
     pub fn reset_stream(&mut self) {
         self.clear();
         self.last = None;
+        self.reset_snap();
     }
 
     pub fn dispatch(&mut self, now: Instant) -> Result<(), &'static str> {
@@ -327,11 +361,13 @@ impl<D: KmBoxDriver> Dispatcher<D> {
             self.clear();
             self.expired += 1;
             if command.limits.is_some() { return Err("待发送位移已超时，请重新武装"); }
+        } else if command.snap.is_some_and(|cooldown| self.in_snap_cooldown(now, cooldown)) {
+            self.pending = None;
         } else if let Some((last, sequence)) = self.last {
             if command.sequence <= sequence {
                 self.clear();
-            } else if now.duration_since(last) >= DISPATCH_INTERVAL {
-                if self.driver.ready() { self.submit(command, now)?; }
+            } else if (command.snap.is_some() || now.duration_since(last) >= DISPATCH_INTERVAL) && self.driver.ready() {
+                self.submit(command, now)?;
             }
         } else if self.driver.ready() {
             self.submit(command, now)?;
@@ -341,7 +377,13 @@ impl<D: KmBoxDriver> Dispatcher<D> {
 
     fn submit(&mut self, command: PendingMove, now: Instant) -> Result<(), &'static str> {
         self.pending = None;
-        let movement = self.limit_live(command);
+        let movement = if command.snap.is_some() {
+            self.live_rate = [0.0; 2];
+            self.live_fraction = [0.0; 2];
+            command.movement
+        } else {
+            self.limit_live(command)
+        };
         if movement.dx != 0 || movement.dy != 0 {
             let queue_ms = now.saturating_duration_since(command.created).as_secs_f64() * 1000.0;
             let context = MoveContext { id: self.submitted + 1, expires_at_ms: command.expires_at_ms,
@@ -349,6 +391,9 @@ impl<D: KmBoxDriver> Dispatcher<D> {
             self.driver.submit_relative(movement, context)?;
             self.submitted += 1;
             self.last_queue_ms = Some(queue_ms);
+            if command.snap.is_some() {
+                self.last_snap = Some(now);
+            }
         }
         self.last = Some((now, command.sequence));
         Ok(())
@@ -456,6 +501,11 @@ impl MotionConfig {
             1.0 + (self.acquisition_gain - 1.0) * boost)
     }
 
+    pub fn for_instant_acquisition(self) -> (Self, f64) {
+        (Self { algorithm: Algorithm::P, prediction_ms: 0.0, slow_radius_px: 0.0, adaptive: false, ..self },
+            self.acquisition_gain)
+    }
+
     fn slowdown(&self, distance: f64) -> f64 {
         if self.slow_radius_px == 0.0 { 1.0 } else { (distance / self.slow_radius_px).clamp(0.25, 1.0) }
     }
@@ -474,7 +524,7 @@ impl Smoothing {
 
     pub(crate) fn controlled(&mut self, offset: [f64; 2], velocity: [f64; 2], scale: [f64; 2], radial: f64,
         half_life_ms: f64, max_step: i32, at: u64, settings: &MotionConfig) -> [i32; 2] {
-        let limit = max_step.clamp(1, KMBOX_AXIS_LIMIT);
+        let limit = max_step.clamp(1, KMBOX_SNAP_LIMIT);
         self.controlled_f64(offset, velocity, scale, radial, half_life_ms, max_step, at, settings)
             .map(|axis| (axis.round() as i32).clamp(-limit, limit))
     }
@@ -508,7 +558,7 @@ impl Smoothing {
     pub fn relative(&mut self, offset: [f64; 2], scale: [f64; 2], dead_zone: f64,
         half_life_ms: f64, max_step: i32, frame_at: u64) -> [i32; 2]
     {
-        let limit = max_step.clamp(1, KMBOX_AXIS_LIMIT);
+        let limit = max_step.clamp(1, KMBOX_SNAP_LIMIT);
         self.relative_f64(offset, scale, dead_zone, half_life_ms, max_step, frame_at)
             .map(|axis| (axis.round() as i32).clamp(-limit, limit))
     }
@@ -521,7 +571,7 @@ impl Smoothing {
             return [0.0, 0.0];
         }
         let raw = [offset[0] * scale[0], offset[1] * scale[1]];
-        let limit = f64::from(max_step.clamp(1, KMBOX_AXIS_LIMIT));
+        let limit = f64::from(max_step.clamp(1, KMBOX_SNAP_LIMIT));
         let value = match self.previous {
             Some((last_at, last)) if half_life_ms > 0.0 => {
                 let elapsed = frame_at.saturating_sub(last_at).max(1) as f64;
@@ -545,12 +595,46 @@ impl Smoothing {
 mod controller_tests {
     use super::*;
 
+    #[derive(Default)]
+    struct RecordingDriver(Vec<RelativeMove>);
+
+    impl KmBoxDriver for RecordingDriver {
+        fn submit_relative(&mut self, movement: RelativeMove, _: MoveContext) -> Result<(), &'static str> {
+            self.0.push(movement);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn instant_snap_bypasses_ramp_and_enforces_cooldown() {
+        let mut dispatcher = Dispatcher::new(RecordingDriver::default());
+        let t0 = Instant::now();
+        let frame_at = now_ms();
+        dispatcher.offer_snap(frame_at, 1, [185.0, -90.0], t0, None, 480, 4000, (1, 0), 400, 35);
+        dispatcher.dispatch(t0).unwrap();
+        assert_eq!(dispatcher.driver.0, vec![RelativeMove { dx: 185, dy: -90 }]);
+        assert_eq!(dispatcher.live_rate, [0.0, 0.0]);
+
+        // Pre-render frames arriving inside the cooldown window must not trigger a second snap.
+        dispatcher.offer_snap(frame_at, 2, [180.0, -88.0], t0 + Duration::from_millis(10), None, 480, 4000, (1, 0), 400, 35);
+        assert!(!dispatcher.has_pending());
+        dispatcher.dispatch(t0 + Duration::from_millis(10)).unwrap();
+        assert_eq!(dispatcher.driver.0.len(), 1);
+
+        // Once cooldown expires, a follow-up snap dispatches without acceleration ramping.
+        let t1 = t0 + Duration::from_millis(36);
+        dispatcher.offer_snap(frame_at, 3, [-42.0, 30.0], t1, None, 480, 4000, (1, 0), 400, 35);
+        dispatcher.dispatch(t1).unwrap();
+        assert_eq!(dispatcher.driver.0.last(), Some(&RelativeMove { dx: -42, dy: 30 }));
+        assert_eq!(dispatcher.driver.0.len(), 2);
+    }
+
     #[test]
     fn low_speed_diagonal_preserves_both_directions_and_the_step_limit() {
         let mut dispatcher = Dispatcher::new(DryRunDriver);
         let now = Instant::now();
         let mut command = PendingMove { movement: RelativeMove { dx: -10, dy: 4 }, precise: None, sequence: 1,
-            frame_at: 0, created: now, expires_at_ms: 0, held: None, limits: Some((120, 4000)), target: None };
+            frame_at: 0, created: now, expires_at_ms: 0, held: None, limits: Some((120, 4000)), snap: None, target: None };
         for horizontal in [-10, 10] {
             command.movement.dx = horizontal;
             let moves: Vec<_> = (0..30).map(|_| dispatcher.limit_live(command)).collect();

@@ -267,6 +267,11 @@ fn start_worker(
                 if let Some(update) = gate.worker(&payload) {
                     safety.event(update);
                 }
+                if gate.wants_immediate_dispatch() {
+                    if let Some(update) = gate.dispatch_live_now() {
+                        safety.event(update);
+                    }
+                }
                 if let Some(note) = diagnostics.observe(&payload, gate.source_revision(), gate.target_update()) {
                     safety.event(note);
                 }
@@ -403,6 +408,8 @@ fn send_monitor(app: AppHandle, state: State<MonitorState>, dry_run: State<DryRu
                         let result = gate.movement.driver.takeover_result(id, event["status"] == "acknowledged");
                         if result == Some(false) {
                             if let Some(update) = gate.live_fault("KMBox 未确认接管，请重新武装") { safety.event(update); }
+                        } else if result == Some(true) {
+                            if let Some(update) = gate.on_takeover_acknowledged() { safety.event(update); }
                         }
                     }
                     continue;
@@ -614,7 +621,7 @@ fn main() {
     let dry_run = DryRunState::default();
     let watchdog = dry_run.clone();
     thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(2));
         if let Ok(mut gate) = watchdog.gate.lock() {
             if gate.movement.driver.timed_out() {
                 if let Some(update) = gate.live_fault("KMBox 命令应答超时，请重新连接并武装") {

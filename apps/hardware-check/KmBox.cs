@@ -533,11 +533,13 @@ namespace VisionHardwareCheck
 #else
             bool linkHeld = false;
 #endif
+            const int autoLimit = 2048;
             long utc = EpochMs(PreciseUtcNow());
-            if (id <= 0 || mask < 1 || mask > 31 || number <= 0 || x < -24 || x > 24 || y < -24 || y > 24 ||
+            if (id <= 0 || mask < 1 || mask > 31 || number <= 0 ||
+                x < -autoLimit || x > autoLimit || y < -autoLimit || y > autoLimit ||
                 expiresAtMs <= utc || expiresAtMs - utc > 45 || reportAtMs > utc || reportAtMs <= 0 ||
                 (!linkHeld && utc - reportAtMs > ReportTimeoutMs)) return false;
-            return QueueRelative(x, y, 24, clock.ElapsedMilliseconds + (expiresAtMs - utc), () =>
+            return QueueRelative(x, y, autoLimit, clock.ElapsedMilliseconds + (expiresAtMs - utc), () =>
             {
 #if KMBOX_AUTO_TRACKING
                 if (!AutoCanMove(mask) ||
@@ -566,7 +568,8 @@ namespace VisionHardwareCheck
         bool QueueRelative(int x, int y, int limit, long expiresAt, Func<bool> inputPermits, Action<string> outcome, long id,
             bool requireFreshReport = true)
         {
-            if (limit < 1 || limit > 24 || (x == 0 && y == 0)) return false;
+            int maxLimit = id > 0 ? 2048 : 24;
+            if (limit < 1 || limit > maxLimit || (x == 0 && y == 0)) return false;
             int dx = Math.Max(-limit, Math.Min(limit, x));
             int dy = Math.Max(-limit, Math.Min(limit, y));
             lock (commands)

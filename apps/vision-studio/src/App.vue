@@ -761,6 +761,12 @@ function reuseStandbyCalibration() {
   addLog(calibrationStatus.value)
 }
 
+function toggleInstantLock(profile: Profile) {
+  if (profile.instantLock && profile.maxStep <= 24) {
+    profile.maxStep = 400
+  }
+}
+
 function profilePayload(entries: Profile[], classes: number[]) {
   return entries.filter((entry) => entry.enabled).map((entry) => ({
     id: entry.id, name: entry.name, mask: entry.mask, toggle: entry.mode === 'toggle',
@@ -774,6 +780,7 @@ function profilePayload(entries: Profile[], classes: number[]) {
     switch_confirm_frames: entry.switchConfirmFrames,
     lost_wait_ms: entry.lostWaitMs, dynamic_range_percent: entry.dynamicRange, mask_axes: entry.maskAxes,
     use_crosshair_check: entry.useCrosshairCheck,
+    instant_lock: entry.instantLock, snap_cooldown_ms: entry.snapCooldownMs,
     per_class: Object.fromEntries(Object.entries(entry.classRules).map(([id, rule]) => [id, {
       threshold: (rule.threshold === '' ? entry.confidence : rule.threshold) / 100,
       priority: rule.priority, anchor: rule.anchor,
@@ -1448,6 +1455,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
                       <span>{{ profileKeys(entry.mask) || '未设键' }}</span>
                       <span>{{ entry.maskAxes ? '屏蔽X/Y' : '保留X/Y' }}</span>
                       <span>{{ crosshair.enabled && entry.useCrosshairCheck ? '准星开' : '准星关' }}</span>
+                      <span v-if="entry.instantLock">一帧定位</span>
                     </div>
                   </li>
                 </ul>
@@ -1850,11 +1858,18 @@ onUnmounted(() => { pendingRealStart?.abort() })
               <div class="card-head"><h2>4. 双阶段吸附、平滑与速度限制</h2></div>
 
               <div class="subpanel">
-                <div class="subpanel-head"><p class="subpanel-title">快速吸附与阶段切换</p></div>
+                <div class="subpanel-head">
+                  <p class="subpanel-title">快速吸附与阶段切换</p>
+                  <label class="inline-check">
+                    <input v-model="profile.instantLock" type="checkbox" @change="toggleInstantLock(profile)" />一帧定位
+                  </label>
+                </div>
                 <div class="form-grid">
                   <label>快速吸附增益<input v-model.number="profile.motion.acquisitionGain" type="number" min="1" max="8" step="0.1" /></label>
                   <label>吸附转跟随距离 (px)<input v-model.number="profile.motion.transitionPx" type="number" min="1" max="160" step="0.1" /></label>
+                  <label v-if="profile.instantLock">定位冷却窗口 (ms)<input v-model.number="profile.snapCooldownMs" type="number" min="0" max="150" /></label>
                 </div>
+                <p v-if="profile.instantLock" class="hint">超出吸附转跟随距离时跳过加速斜坡，单包直发目标位移（校准比例 × 跟随增益 × 快速吸附增益）；若已在游戏内校准，快速吸附增益建议设为 1。冷却窗口用于等待画面更新后再判定残留偏差，避免二次过冲。</p>
               </div>
 
               <div class="subpanel">
@@ -1888,7 +1903,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
                     <label>水平死区 (px)<input v-model.number="profile.deadZoneAxes[0]" type="number" min="0" max="96" step="0.1" /></label>
                     <label>垂直死区 (px)<input v-model.number="profile.deadZoneAxes[1]" type="number" min="0" max="96" step="0.1" /></label>
                   </template>
-                  <label>单轴单步上限 (1–24)<input v-model.number="profile.maxStep" type="number" min="1" max="24" /></label>
+                  <label>单轴单步上限 (1–2048)<input v-model.number="profile.maxStep" type="number" min="1" max="2048" /></label>
                   <label>真实速度上限 (单位/s)<input v-model.number="profile.maxSpeed" type="number" min="90" max="1200" /></label>
                   <label>真实加速度 (单位/s²)<input v-model.number="profile.acceleration" type="number" min="1" max="20000" /></label>
                 </div>

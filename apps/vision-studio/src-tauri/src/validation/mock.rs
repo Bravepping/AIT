@@ -915,6 +915,48 @@ pub(super) fn verify() -> Result<Value, String> {
 #[test]
 fn mock_transport_regression() { verify().unwrap(); }
 
+#[test]
+fn real_instant_lock_fires_single_snap_and_respects_cooldown() {
+    let mut profile = real_profile(1, "一帧定位", 2, 1200, true);
+    profile["classes"] = json!([1]);
+    profile["gain_x"] = json!(1.0);
+    profile["gain_y"] = json!(1.0);
+    profile["tracking_gain"] = json!([1.0, 1.0]);
+    profile["max_step"] = json!(400);
+    profile["instant_lock"] = json!(true);
+    profile["snap_cooldown_ms"] = json!(80);
+    profile["lost_wait_ms"] = json!(120);
+    profile["motion"] = json!({"algorithm":"pd","derivative_ms":[16,16],"prediction_ms":0,"slow_radius_px":40,
+        "adaptive":true,"acquisition_gain":2.0,"transition_px":12});
+    let mut gate = real_gate_for(vec![profile]);
+    send_frame(&mut gate, 1, &[]);
+    gate.buttons(&physical_input(0, 1));
+    assert_eq!(gate.arm_real().unwrap()["mode"], "real");
+
+    gate.buttons(&physical_input(2, 2));
+    assert!(gate.movement.driver.takeover_requested);
+    let far = [[480.0, 300.0, 520.0, 340.0, 0.95, 1.0]];
+    let locked = send_frame(&mut gate, 2, &far).unwrap();
+    assert_eq!(locked["candidate"]["relative"], json!([360, 0]));
+    assert!(gate.wants_immediate_dispatch());
+    assert!(gate.dispatch_live_now().is_none());
+    assert_eq!(gate.movement.driver.sent, vec![RelativeMove { dx: 360, dy: 0 }]);
+
+    // Pre-render frame inside the 80 ms cooldown must not fire a second snap.
+    send_frame(&mut gate, 3, &far);
+    assert!(!gate.wants_immediate_dispatch());
+    gate.tick();
+    assert_eq!(gate.movement.submitted, 1);
+
+    // Post-snap shifted detection breaks old Track ID but hands off directly to fine tracking.
+    let settled = [[305.0, 300.0, 345.0, 340.0, 0.95, 1.0]];
+    send_frame(&mut gate, 4, &settled);
+    let fine = gate.snapshot();
+    assert_eq!(fine["candidate"]["control_phase"], "tracking");
+    gate.tick_at(Instant::now() + Duration::from_millis(20));
+    assert_eq!(gate.movement.submitted, 2);
+}
+
 pub(super) fn write_transport(report: u64, report_at_ms: u64) -> Result<(), String> {
     let stdout = std::io::stdout();
     let mut gate = setup(KmBoxPipe(stdout.lock()))?;

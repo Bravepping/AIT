@@ -20,7 +20,7 @@ from PIL import Image, ImageOps
 
 from ndi_capture import NdiRuntime, Video, bind, copy_rgb
 from vision_model import decode, letterbox
-from worker import VisionWorker, crosshair_lookup, detect_crosshair
+from worker import VisionWorker, crosshair_lookup, detect_crosshair, render_preview
 
 
 class SendConfig(c.Structure):
@@ -334,6 +334,87 @@ def verify_crosshair():
     print(f"PASS crosshair ROI, same-frame events, raw RGB sampling; 640x640 / 8 colors p50={p50:.3f} ms p95={p95:.3f} ms")
 
 
+def verify_inference_lifecycle():
+    rgb = np.zeros((360, 640, 3), dtype=np.uint8)
+    boxes = np.array([[30, 40, 110, 130, 0.9, 1]])
+
+    def check_center(jpeg):
+        with Image.open(io.BytesIO(base64.b64decode(jpeg))) as image:
+            x, y = image.width // 2, image.height // 2
+            assert not np.asarray(image.crop((x - 5, y - 5, x + 6, y + 6))).any()
+
+    check_center(render_preview(rgb, []))
+    check_center(render_preview(rgb, boxes))
+    messages = queue.Queue()
+    closed = []
+    inferred = []
+
+    class TestModel:
+        provider = "CPU"
+        description = "synthetic model"
+        test_ms = 0
+        test_count = 0
+        backend_details = {}
+
+        def __init__(self, path, _provider):
+            self.path = path
+
+        def infer_prepared(self, *_):
+            inferred.append(self.path)
+            return boxes, 1.0
+
+        def close(self):
+            closed.append(self.path)
+
+    def receive(kind, **expected):
+        deadline = time.monotonic() + 5
+        while True:
+            actual, fields = messages.get(timeout=max(0, deadline - time.monotonic()))
+            if actual == kind and all(fields.get(key) == value for key, value in expected.items()):
+                return fields
+            assert time.monotonic() < deadline, (kind, expected)
+
+    worker = VisionWorker(lambda kind, **fields: messages.put((kind, fields)))
+
+    def submit_frame(sequence):
+        with worker.changed:
+            worker.frame = sequence, worker.source_id, rgb, time.time_ns() // 1_000_000, time.perf_counter_ns()
+            worker.changed.notify_all()
+
+    try:
+        with patch("worker.VisionModel", TestModel), patch.object(worker, "prepare_frame", wraps=worker.prepare_frame) as prepare:
+            worker.load(1, "first.onnx", "CPU")
+            receive("model", model=1, provider="CPU")
+            submit_frame(1)
+            receive("inference", model=1, runs=1)
+            worker.set_preview(30, 1, boxes=True)
+            annotated = receive("preview", preview=1)["image"]
+            check_center(annotated)
+            assert annotated != render_preview(rgb, [])
+
+            worker.load(2, None, None)
+            receive("model", model=2, unloaded=True)
+            assert closed == ["first.onnx"]
+            assert worker.model_online is worker.result is worker.prepared is None
+            prepare.reset_mock()
+            worker.set_preview(30, 2, boxes=False)
+            submit_frame(2)
+            check_center(receive("preview", preview=2)["image"])
+            worker.sample_pixel(1, 0.5, 0.5)
+            assert receive("crosshair_sample", sample=1)["rgb"] == [0, 0, 0]
+            prepare.assert_not_called()
+            assert inferred == ["first.onnx"]
+
+            worker.load(3, "second.onnx", "CPU")
+            receive("model", model=3, provider="CPU")
+            submit_frame(3)
+            receive("inference", model=3, runs=1)
+            assert inferred[-1] == "second.onnx"
+    finally:
+        worker.close()
+    print("PASS unload acknowledgement, preview continuity, restart, and unmarked JPEG center")
+
+
 def run(model, runtime):
     verify_crosshair()
     rgb = np.zeros((360, 640, 3), dtype=np.uint8)
@@ -433,6 +514,7 @@ def run(model, runtime):
 if __name__ == "__main__":
     if sys.argv[1] == "--crosshair":
         verify_crosshair()
+        verify_inference_lifecycle()
     elif sys.argv[1] == "--compare-ndi":
         compare_ndi(*(Path(argument).resolve() for argument in sys.argv[2:]))
     elif sys.argv[1] == "--verify-trt-recovery":

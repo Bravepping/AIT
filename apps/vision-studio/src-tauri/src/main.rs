@@ -42,6 +42,7 @@ enum WorkerCommand {
     Discover,
     Stream { source: u32, name: String, url: String },
     Model { model: u32, provider: Provider, filename: Option<String> },
+    UnloadModel { model: u32 },
     Preview {
         fps: u8,
         preview: u32,
@@ -307,6 +308,7 @@ fn send_worker(state: State<WorkerState>, dry_run: State<DryRunState>, mut comma
     let mut slot = state.0.lock().map_err(|error| error.to_string())?;
     match &command {
         WorkerCommand::Model { model, .. } => dry_run.update(|gate| gate.request_model(*model)),
+        WorkerCommand::UnloadModel { model } => dry_run.update(|gate| gate.unload_model(*model)),
         WorkerCommand::Stream { source, name, .. } => dry_run.update(|gate| gate.request_named_stream(*source, name.clone())),
         _ => {}
     }

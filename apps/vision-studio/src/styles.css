@@ -42,6 +42,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
   top: 0;
   z-index: 20;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 14px;
@@ -163,6 +164,18 @@ button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-v
 }
 
 .workspace { min-width: 0; padding: 18px 22px 28px; display: grid; align-content: start; gap: 14px; }
+.stop-feedback {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 10px 14px;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.stop-feedback.warn { color: var(--warn); }
+.stop-feedback.error { color: var(--danger); }
 .page-head {
   display: flex;
   align-items: center;

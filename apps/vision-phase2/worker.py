@@ -85,7 +85,7 @@ class VisionWorker:
         self.result = None
         self.last_preparation = 0
         self.replaced = 0
-        self.model_id = 0
+        self.model_id = None
         self.model_request = None
         self.sample_request = None
         self.crosshair_settings = None
@@ -311,7 +311,7 @@ class VisionWorker:
                 self.changed.wait_for(lambda: self.closed, timeout=3)
 
     def run_inference(self):
-        current_id = -1
+        current_id = None
         model = None
         last_source = -1
         total_ms = total_runs = 0
@@ -350,10 +350,12 @@ class VisionWorker:
                 if model is not None:
                     model.close()
                 model = None
+                last_source = -1
                 total_runs = total_ms = next_update = 0
                 reselected = 0
                 timings.clear()
                 if request is None:
+                    self.emit("model", model=model_id, unloaded=True)
                     continue
                 requested = request[1]
                 self.emit("model_loading", model=model_id, status=f"正在初始化 {requested}，首次构建引擎可能需要数分钟")
@@ -444,7 +446,7 @@ class VisionWorker:
             fields = dict(provider=model.provider, filename=Path(path).name, width=width, height=height,
                           count=len(boxes), elapsed=round(elapsed, 2), threshold=CONFIDENCE_THRESHOLD,
                           max_score=round(float(boxes[:, 4].max()), 3) if len(boxes) else None,
-                          image=render_preview(rgb, boxes, bounds=(960, 640), draw_center=False))
+                          image=render_preview(rgb, boxes, bounds=(960, 640)))
         except Exception as ex:
             fields = {"error": str(ex)}
         self.emit("sample", sample=sample_id, model=model_id, **fields)
@@ -492,7 +494,7 @@ class VisionWorker:
                 time.sleep(0.02)
                 continue
             try:
-                image = render_preview(rgb, boxes, draw_center=not raw)
+                image = render_preview(rgb, boxes)
                 with self.preview_output:
                     with self.changed:
                         if (self.preview_id != preview_id or not self.preview_fps or self.source_id != source
@@ -550,7 +552,7 @@ def stream_timings(timings):
             "inference_fps": round((count - 1) / max(times[-1] - times[0], 1e-6), 2)}
 
 
-def render_preview(rgb, boxes, bounds=(640, 360), draw_center=True):
+def render_preview(rgb, boxes, bounds=(640, 360)):
     image = Image.fromarray(rgb)
     width, height = image.size
     image.thumbnail(bounds)
@@ -560,10 +562,6 @@ def render_preview(rgb, boxes, bounds=(640, 360), draw_center=True):
         rect = (left * sx, top * sy, right * sx, bottom * sy)
         draw.rectangle(rect, outline="#48eaa0", width=2)
         draw.text(rect[:2], f"{int(category)} {score:.2f}", fill="#48eaa0")
-    if draw_center:
-        x, y = image.width / 2, image.height / 2
-        draw.line((x - 5, y, x + 5, y), fill="#ffffff")
-        draw.line((x, y - 5, x, y + 5), fill="#ffffff")
     output = io.BytesIO()
     image.save(output, format="JPEG", quality=75)
     return base64.b64encode(output.getvalue()).decode("ascii")
@@ -592,6 +590,8 @@ def main():
                     worker.stream(message["source"], message["name"], message["url"])
                 elif command == "model":
                     worker.load(message["model"], message["path"], message["provider"])
+                elif command == "unload_model":
+                    worker.load(message["model"], None, None)
                 elif command == "sample":
                     worker.sample(message["sample"], message["model"], message["path"])
                 elif command == "preview":

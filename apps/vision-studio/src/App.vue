@@ -58,6 +58,11 @@ const xyRecoveryPending = ref(false)
 const dryRun = shallowRef<DryRun>({ kind: 'dry_run', state: 'Idle', armed: false, active: false,
   reason: '等待实时状态', candidate: null, mode: 'dry_run', real_control_available: false })
 const dryError = ref('')
+const stoppingFollowing = ref(false)
+const waitingForAxes = ref(false)
+const stopFeedback = ref<{ text: string; tone: 'info' | 'warn' | 'error' } | null>(null)
+let stopFeedbackTimer: number | undefined
+let logExportRevision = 0
 const observedX = ref<number | ''>('')
 const observedY = ref<number | ''>('')
 const desktopWidth = ref<number | ''>('')
@@ -87,6 +92,9 @@ const requestedEngine = ref<Engine>(engineOptions.includes(preferences.engine) ?
 const activeEngine = ref('')
 const modelStatus = ref('模型未加载')
 const loadingModel = ref(false)
+const unloadingModel = ref(false)
+const modelError = ref(false)
+const inferenceManuallyStopped = ref(false)
 const selectedModel = ref(preferences.model || '1013v26s_640.onnx')
 const modelFiles = ref<string[]>([])
 const discovering = ref(false)
@@ -267,7 +275,23 @@ const crosshairCommand = computed<Extract<Command, { cmd: 'crosshair' }>>(() => 
   }
 })
 const workReady = computed(() => streamState.value === 'live' && !!activeEngine.value &&
-  !!kmBox.value?.connected && kmBox.value.monitoring && !kmBox.value.halted)
+  !unloadingModel.value && !modelError.value && !!kmBox.value?.connected && kmBox.value.monitoring && !kmBox.value.halted)
+const modelControlsBusy = computed(() => !ready.value || loadingModel.value || unloadingModel.value || startingWork.value)
+const restoringAxes = computed(() => waitingForAxes.value || kmBox.value?.xy_status === 'restoring')
+const canStopFollowing = computed(() => !stoppingFollowing.value && !waitingForAxes.value &&
+  (dryRun.value.armed || dryRun.value.mode === 'real' || realArming.value))
+const stopFollowingLabel = computed(() => restoringAxes.value && !canStopFollowing.value ? '正在解除屏蔽…'
+  : stoppingFollowing.value ? '正在停止…' : realArming.value ? '取消跟随启动' : '停止跟随')
+const followingStatus = computed(() => {
+  if (restoringAxes.value) return { tone: 'warn', text: '解除屏蔽中' }
+  if (stoppingFollowing.value) return { tone: 'warn', text: '正在停止跟随' }
+  if (realArming.value) return { tone: 'warn', text: '正在启动跟随' }
+  if (dryRun.value.state === 'Fault') return { tone: 'bad', text: '跟随异常' }
+  if (dryRun.value.mode === 'real') return dryRun.value.active
+    ? { tone: 'ok', text: '真实跟随中' } : { tone: 'warn', text: '武装等待中' }
+  if (dryRun.value.armed) return { tone: 'ok', text: '只读测试中' }
+  return { tone: 'idle', text: '跟随未开启' }
+})
 const xyStatus = computed(() => {
   switch (kmBox.value?.xy_status) {
     case 'masking': return '正在等待屏蔽 X/Y 的应答'
@@ -337,10 +361,11 @@ const ndiHealth = computed(() => {
   return { tone: 'idle', text: '未连接' }
 })
 const engineHealth = computed(() => {
-  if (activeEngine.value) return { tone: 'ok', text: activeEngine.value }
   if (loadingModel.value) return { tone: 'warn', text: '加载中' }
-  if (modelStatus.value !== '模型未加载') return { tone: 'bad', text: '异常' }
-  return { tone: 'idle', text: '未加载' }
+  if (unloadingModel.value) return { tone: 'warn', text: '关闭中' }
+  if (modelError.value) return { tone: 'bad', text: '异常' }
+  if (activeEngine.value) return { tone: 'ok', text: activeEngine.value }
+  return { tone: 'idle', text: inferenceManuallyStopped.value ? '已关闭' : '未加载' }
 })
 const kmboxHealth = computed(() => {
   if (kmBox.value?.halted) return { tone: 'bad', text: '已锁止' }
@@ -395,8 +420,8 @@ async function launch() {
   sourceSelection.value = ''
   activeEngine.value = ''
   backend.value = null
-  modelStatus.value = '模型未加载'
-  loadingModel.value = false
+  modelStatus.value = inferenceManuallyStopped.value ? '推理已关闭（模型未加载）' : '模型未加载'
+  loadingModel.value = unloadingModel.value = modelError.value = false
   discovering.value = false
   cudaChecking.value = false
   cudaStatus.value = ''
@@ -443,6 +468,8 @@ async function discover() {
 }
 
 async function changeStream(source: Source | null | undefined, loadIfNeeded = true) {
+  const autoLoad = loadIfNeeded && !inferenceManuallyStopped.value
+  const modelAtStart = modelRevision
   resetStreams()
   if (source) {
     streamState.value = 'connecting'
@@ -460,13 +487,16 @@ async function changeStream(source: Source | null | undefined, loadIfNeeded = tr
   }
   if (ok && source) {
     preferredSource.value = source.name
-    if (loadIfNeeded && !activeEngine.value && !loadingModel.value) await loadModel()
+    if (autoLoad && modelAtStart === modelRevision && !inferenceManuallyStopped.value && !activeEngine.value) await loadModel()
   }
 }
 
 async function loadModel() {
-  modelRevision++
+  if (!ready.value || loadingModel.value || unloadingModel.value) return
+  const revision = ++modelRevision
+  const workerSession = session
   const provider = requestedEngine.value
+  inferenceManuallyStopped.value = modelError.value = false
   activeEngine.value = ''
   backend.value = null
   loadingModel.value = true
@@ -475,10 +505,27 @@ async function loadModel() {
   recentInference = null
   previewImage.value = ''
   previewNaturalDims.value = null
-  const ok = await send({ cmd: 'model', model: modelRevision, provider, filename: selectedModel.value })
-  if (!ok) {
+  const ok = await send({ cmd: 'model', model: revision, provider, filename: selectedModel.value })
+  if (!ok && session === workerSession && modelRevision === revision && loadingModel.value) {
     loadingModel.value = false
+    modelError.value = true
     modelStatus.value = `${provider} 加载请求失败，详情见运行日志`
+  }
+}
+
+async function unloadModel() {
+  if (modelControlsBusy.value || (!activeEngine.value && !modelError.value)) return
+  const workerSession = session
+  unloadingModel.value = inferenceManuallyStopped.value = true
+  modelStatus.value = '正在关闭推理并释放模型…'
+  if (dryRun.value.armed || dryRun.value.mode === 'real' || realArming.value) await setDryRun(false)
+  if (session !== workerSession || !ready.value) return
+  const revision = ++modelRevision
+  const ok = await send({ cmd: 'unload_model', model: revision })
+  if (!ok && session === workerSession && modelRevision === revision && unloadingModel.value) {
+    unloadingModel.value = false
+    modelError.value = true
+    modelStatus.value = '关闭推理请求失败，详情见运行日志'
   }
 }
 
@@ -589,15 +636,24 @@ async function checkCuda() {
 }
 
 async function exportLog() {
+  const revision = ++logExportRevision
   logError.value = ''
   const text = logs.value
     .map((entry) => `${entry.at.toISOString()}  ${entry.text}`)
     .join('\n')
   try {
-    logPath.value = await invoke<string>('export_log', { text })
+    const path = await invoke<string>('export_log', { text })
+    if (revision === logExportRevision) logPath.value = path
   } catch (error) {
-    logError.value = asText(error)
+    if (revision === logExportRevision) logError.value = asText(error)
   }
+}
+
+function clearLogs() {
+  logExportRevision++
+  logs.value = []
+  logPath.value = logError.value = ''
+  logFilter.value = 'all'
 }
 
 function updateInference(message: Inference) {
@@ -643,13 +699,14 @@ function waitForStartup(check: () => boolean | string, timeout: number, onTimeou
 }
 
 async function startWork() {
-  if (!ready.value || startingWork.value || configBusy.value || workReady.value) return
+  if (!ready.value || startingWork.value || unloadingModel.value || configBusy.value || workReady.value) return
+  inferenceManuallyStopped.value = false
   startingWork.value = true
   startupIssues.value = []
   const workerStopped = () => ready.value ? '' : '推理进程已停止。'
 
   async function prepareModel() {
-    if (activeEngine.value) return
+    if (activeEngine.value && !modelError.value) return
     if (!loadingModel.value) await loadModel()
     await waitForStartup(() => workerStopped() || !!activeEngine.value ||
       (!loadingModel.value && modelStatus.value), 120000, '模型加载超时，请检查推理设置。')
@@ -895,21 +952,60 @@ function importConfiguration(event: Event) {
 }
 
 async function setDryRun(enabled: boolean) {
-  if (enabled && (configBusy.value || startingWork.value)) return
+  if (enabled && (configBusy.value || startingWork.value || unloadingModel.value)) return false
   if (!enabled) pendingRealStart?.abort()
   const revision = ++controlsRevision
   dryError.value = ''
   try {
+    if (!isTauri()) throw new Error('桌面环境不可用')
     if (!enabled) await invoke('stop_gate')
     else if (await profileSync && revision === controlsRevision) await invoke('arm_gate')
+    return true
   } catch (error) {
     dryError.value = asText(error)
     addLog(`Dry Run · ${dryError.value}`, 'error')
+    return false
   }
 }
 
+function showStopFeedback(text: string, tone: 'info' | 'warn' | 'error' = 'info') {
+  window.clearTimeout(stopFeedbackTimer)
+  stopFeedback.value = { text, tone }
+  stopFeedbackTimer = window.setTimeout(() => { stopFeedback.value = null }, 4000)
+}
+
+async function stopFollowing() {
+  if (!canStopFollowing.value) return
+  const real = dryRun.value.mode === 'real'
+  const starting = realArming.value
+  stoppingFollowing.value = true
+  const stopped = await setDryRun(false)
+  stoppingFollowing.value = false
+  if (!stopped) {
+    showStopFeedback(`停止跟随失败 · ${dryError.value}`, 'error')
+  } else if (xyRecoveryPending.value) {
+    showStopFeedback('已停止跟随，物理 X/Y 恢复待确认，请重连原 KMBox。', 'warn')
+  } else if (real && ['masking', 'masked', 'restoring'].includes(kmBox.value?.xy_status ?? '')) {
+    waitingForAxes.value = true
+    showStopFeedback('已停止真实跟随，正在确认解除物理 X/Y 屏蔽。', 'warn')
+  } else {
+    showStopFeedback(real ? '已停止真实跟随' : starting ? '已取消真实跟随启动' : '已停止只读测试')
+  }
+}
+
+watch([() => kmBox.value?.xy_status, xyRecoveryPending], ([status, needsRecovery]) => {
+  if (!waitingForAxes.value) return
+  if (status === 'restored' || needsRecovery) {
+    waitingForAxes.value = false
+    if (needsRecovery) showStopFeedback('物理 X/Y 恢复待确认，请重连原 KMBox。', 'warn')
+    else showStopFeedback('已停止真实跟随，物理 X/Y 屏蔽已解除。')
+  }
+})
+
 async function armReal() {
-  if (!ready.value || realArming.value || configBusy.value || startingWork.value || realStartBlocked.value || dryRun.value.mode === 'real') return
+  if (!ready.value || realArming.value || configBusy.value || startingWork.value || unloadingModel.value ||
+      stoppingFollowing.value || restoringAxes.value || realStartBlocked.value || dryRun.value.mode === 'real') return
+  inferenceManuallyStopped.value = false
   realArming.value = true
   const revision = ++controlsRevision
   const request = new AbortController()
@@ -988,16 +1084,17 @@ function readEvent(message: WorkerEvent) {
       void syncProfiles()
       void refreshModels()
       void invoke('report_frontend_ready')
-      if (startOnOpen.value) void startWork()
+      if (startOnOpen.value && !inferenceManuallyStopped.value) void startWork()
       break
     }
     case 'worker_exit':
       workerState.value = 'failed'
       if (crosshairSampling.value) finishCrosshairSample('推理进程已退出，无法取色。')
       workerError.value = '推理进程已退出。请查看日志后重启进程。'
-      loadingModel.value = discovering.value = cudaChecking.value = false
+      loadingModel.value = unloadingModel.value = modelError.value = discovering.value = cudaChecking.value = false
       activeEngine.value = ''
-      modelStatus.value = '模型未加载'
+      backend.value = null
+      modelStatus.value = inferenceManuallyStopped.value ? '推理已关闭（模型未加载）' : '模型未加载'
       resetStreams()
       addLog(workerError.value, 'error')
       break
@@ -1053,6 +1150,15 @@ function readEvent(message: WorkerEvent) {
     case 'model':
       if (message.model !== modelRevision) break
       loadingModel.value = false
+      if (message.unloaded) {
+        unloadingModel.value = modelError.value = false
+        activeEngine.value = ''
+        backend.value = inference.value = recentInference = null
+        modelStatus.value = '推理已关闭（模型未加载）'
+        addLog(modelStatus.value)
+        break
+      }
+      modelError.value = !!message.error || !message.provider
       activeEngine.value = message.error ? '' : message.provider ?? ''
       backend.value = message.backend ?? null
       modelStatus.value = message.error
@@ -1071,7 +1177,7 @@ function readEvent(message: WorkerEvent) {
       }
       break
     case 'inference':
-      if (message.source === sourceRevision && message.model === modelRevision && streamState.value === 'live') {
+      if (!unloadingModel.value && message.source === sourceRevision && message.model === modelRevision && streamState.value === 'live') {
         updateInference(message)
       }
       break
@@ -1203,7 +1309,6 @@ watch(selection, (id) => {
   localStorage.setItem('vision-v17-selection', JSON.stringify(id))
 })
 watch(page, (current) => {
-  if (current !== '总览') pendingRealStart?.abort()
   if (current !== '总览' && crosshairSampling.value) finishCrosshairSample('', false)
 })
 watch(streamState, (state) => {
@@ -1232,7 +1337,10 @@ watch(showPreviewBoxes, () => {
 })
 
 onMounted(() => { void launch() })
-onUnmounted(() => { pendingRealStart?.abort() })
+onUnmounted(() => {
+  pendingRealStart?.abort()
+  window.clearTimeout(stopFeedbackTimer)
+})
 </script>
 
 <template>
@@ -1260,8 +1368,13 @@ onUnmounted(() => { pendingRealStart?.abort() })
           <strong>{{ kmboxHealth.text }}</strong>
         </button>
       </div>
-      <button class="button compact danger" type="button" @click="setDryRun(false)">停止跟随</button>
+      <span class="pill" :class="followingStatus.tone" role="status">{{ followingStatus.text }}</span>
+      <button class="button compact danger" type="button" :disabled="!canStopFollowing"
+        :title="canStopFollowing ? '停止跟随并解除物理轴屏蔽' : followingStatus.text"
+        @click="stopFollowing">{{ stopFollowingLabel }}</button>
     </div>
+    <p v-if="stopFeedback" class="stop-feedback" :class="stopFeedback.tone"
+      :role="stopFeedback.tone === 'error' ? 'alert' : 'status'">{{ stopFeedback.text }}</p>
   </header>
 
   <div class="shell">
@@ -1330,7 +1443,6 @@ onUnmounted(() => { pendingRealStart?.abort() })
               <button v-if="!holdDiagnostics && !realArming" class="button primary" type="button"
                 :disabled="!ready || startingWork || configBusy || !!realStartBlocked || dryRun.mode === 'real'"
                 @click="startRealFromOverview">{{ dryRun.mode === 'real' ? '真实跟随已开启' : '开始真实跟随' }}</button>
-              <button v-if="realArming" class="button" type="button" @click="setDryRun(false)">取消启动</button>
               <button class="button" type="button"
                 :disabled="!workReady || startingWork || dryRun.armed || dryRun.mode === 'real'"
                 @click="setDryRun(true)">只计算位移</button>
@@ -1339,7 +1451,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
                 {{ startingWork ? '正在启动…' : '仅启动设备' }}
               </button>
               <button class="button danger" type="button"
-                :disabled="!dryRun.armed && dryRun.mode !== 'real' && !realArming" @click="setDryRun(false)">停止</button>
+                :disabled="!canStopFollowing" @click="stopFollowing">{{ stopFollowingLabel }}</button>
             </div>
             <label class="inline-check"><input v-model="startOnOpen" type="checkbox" />打开软件时自动启动推理和监控</label>
           </div>
@@ -1496,7 +1608,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
         <section class="card">
           <div class="card-head">
             <h2>推理与系统性能</h2>
-            <span class="hint">推理延迟与显存摘要</span>
+            <button type="button" class="button compact" @click="page = '设备与推理'">推理 · {{ engineHealth.text }}</button>
           </div>
           <div class="kpi-strip">
             <div class="kpi-box">
@@ -1562,26 +1674,29 @@ onUnmounted(() => { pendingRealStart?.abort() })
             <span class="pill" :class="engineHealth.tone">{{ engineHealth.text }}</span>
           </div>
           <label for="model-engine">推理后端引擎</label>
-          <select id="model-engine" v-model="requestedEngine" :disabled="!ready || loadingModel || startingWork" @change="loadModel">
+          <select id="model-engine" v-model="requestedEngine" :disabled="modelControlsBusy" @change="loadModel">
             <option v-for="engine in engineOptions" :key="engine" :disabled="!providers.includes(engine)" :value="engine">
               {{ engine }}
             </option>
           </select>
           <label for="model-file">ONNX 模型文件</label>
           <div class="input-group">
-            <select id="model-file" v-model="selectedModel" :disabled="!ready || loadingModel || startingWork || !modelFiles.length" @change="loadModel">
+            <select id="model-file" v-model="selectedModel" :disabled="modelControlsBusy || !modelFiles.length" @change="loadModel">
               <option v-if="!modelFiles.length" :value="selectedModel">{{ selectedModel }}</option>
               <option v-for="file in modelFiles" :key="file" :value="file">{{ file }}</option>
             </select>
-            <button class="button" type="button" :disabled="!ready || loadingModel" @click="refreshModels">刷新</button>
+            <button class="button" type="button" :disabled="modelControlsBusy" @click="refreshModels">刷新</button>
           </div>
           <div class="button-group">
-            <button class="button primary" type="button" :disabled="!ready || loadingModel || startingWork || !providers.includes(requestedEngine)" @click="loadModel">
-              {{ loadingModel ? '加载中…' : '加载模型' }}
+            <button class="button primary" type="button" :disabled="modelControlsBusy || !providers.includes(requestedEngine)" @click="loadModel">
+              {{ loadingModel ? '加载中…' : '开启推理' }}
+            </button>
+            <button class="button danger" type="button" :disabled="modelControlsBusy || (!activeEngine && !modelError)" @click="unloadModel">
+              {{ unloadingModel ? '关闭中…' : '关闭推理' }}
             </button>
             <button class="button" type="button" :disabled="!ready || cudaChecking" @click="checkCuda">CUDA 自检</button>
           </div>
-          <p class="status" :class="{ fault: !loadingModel && !activeEngine && modelStatus !== '模型未加载' }" aria-live="polite">{{ modelStatus }}</p>
+          <p class="status" :class="{ fault: modelError && !unloadingModel }" aria-live="polite">{{ modelStatus }}</p>
           <p v-if="cudaStatus" class="status" aria-live="polite">{{ cudaStatus }}</p>
         </section>
 
@@ -2049,6 +2164,7 @@ onUnmounted(() => { pendingRealStart?.abort() })
               {{ deviceAOperation ? '结束设备 A 操作标记' : '开始设备 A 操作标记' }}
             </button>
             <button class="button compact" type="button" :disabled="!logs.length" @click="exportLog">导出日志</button>
+            <button class="button compact danger" type="button" :disabled="!logs.length" @click="clearLogs">清空日志</button>
           </div>
         </div>
         <p v-if="logPath" class="status" aria-live="polite">日志已保存到 {{ logPath }}</p>

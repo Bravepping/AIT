@@ -420,6 +420,46 @@ fn real_standby_validates_each_hold_and_excludes_toggle_profiles() {
 }
 
 #[test]
+fn unloading_the_model_stops_control_and_allows_rearming() {
+    for real in [false, true] {
+        let mut gate = if real { setup_real() } else { setup(MockKmBox::default()).unwrap() };
+        gate.buttons(&physical_input(3, 2));
+        send_frame(&mut gate, 2, &FIRST);
+        assert_eq!(gate.snapshot()["state"], "Running");
+        assert_eq!(gate.movement.driver.takeover_requested, real);
+
+        assert_eq!(gate.unload_model(2)["state"], "Stopped");
+        assert!(!gate.movement.driver.live);
+        assert!(!gate.movement.driver.takeover_requested);
+        assert!(!gate.movement.has_pending());
+        assert!(gate.snapshot()["observation"]["inference_age_ms"].is_null());
+        gate.worker(&json!({"kind":"model","model":2,"unloaded":true}));
+        gate.worker(&json!({"kind":"model","model":1,"provider":"TensorRT"}));
+        assert_eq!(gate.snapshot()["state"], "Stopped");
+        assert!(gate.arm().is_err());
+
+        gate.request_model(3);
+        gate.worker(&json!({"kind":"model","model":3,"provider":"TensorRT"}));
+        let mut frame = fixture_frame(3, &FIRST);
+        frame["model"] = json!(3);
+        gate.worker(&frame);
+        gate.buttons(&physical_input(0, 3));
+        let update = if real { gate.arm_real() } else { gate.arm() };
+        assert_eq!(update.unwrap()["state"], "Armed");
+    }
+}
+
+#[test]
+fn unloaded_acknowledgement_keeps_idle_controller_out_of_fault() {
+    let mut gate = setup(MockKmBox::default()).unwrap();
+    gate.stop_manual();
+    assert_eq!(gate.unload_model(2)["state"], "Idle");
+    gate.worker(&json!({"kind":"model","model":2,"unloaded":true}));
+    assert_eq!(gate.snapshot()["state"], "Idle");
+    assert_eq!(gate.snapshot()["reason"], "等待模型就绪");
+}
+
+#[test]
 fn real_tracking_waits_for_mask_ack_and_releases_before_late_ack() {
     let mut gate = setup_real();
     gate.movement.driver.delay_takeover_ack = true;

@@ -5,6 +5,7 @@ export type Command =
   | { cmd: 'discover' | 'cuda_check' }
   | { cmd: 'stream'; source: number; name: string; url: string }
   | { cmd: 'model'; model: number; provider: Engine; filename?: string }
+  | { cmd: 'unload_model'; model: number }
   | { cmd: 'preview'; fps: number; preview: number; raw?: boolean; boxes?: boolean }
   | { cmd: 'crosshair'; enabled: boolean; center_pct: [number, number]; radius_px: number; min_pixels: number;
       mode: 'gate' | 'dynamic'; max_offset_px: number; grace_frames: number; colors: [number, number, number, number][] }
@@ -128,7 +129,7 @@ export type WorkerEvent =
   | { kind: 'crosshair_sample'; sample: number; rgb?: [number, number, number]; x?: number; y?: number; error?: string }
   | { kind: 'stream_state'; state: 'lost' | 'resumed' | 'live'; source: number; gap_ms: number }
   | { kind: 'sources'; sources: [string, string][]; error?: string }
-  | { kind: 'model'; model: number; error?: string; phase?: 'load' | 'inference'; requested?: Engine; provider?: Engine; metadata?: string; backend?: Backend }
+  | { kind: 'model'; model: number; unloaded?: boolean; error?: string; phase?: 'load' | 'inference'; requested?: Engine; provider?: Engine; metadata?: string; backend?: Backend }
   | { kind: 'model_loading'; model: number; status: string }
   | { kind: 'cuda_check'; status: string; details?: string[] }
   | { kind: 'kmbox_error'; error: string }

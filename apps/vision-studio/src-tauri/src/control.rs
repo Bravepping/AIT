@@ -735,6 +735,17 @@ impl<D: KmBoxDriver> AutomationController<D> {
         self.reset_input("正在切换推理引擎")
     }
 
+    pub fn unload_model(&mut self, model: u32) -> Value {
+        self.model = model;
+        self.model_ready = false;
+        self.frame = None;
+        if self.armed() || self.real_requested() {
+            return self.disarm("推理已手动关闭");
+        }
+        self.auto_preview_pending = false;
+        self.stop(AutomationState::Idle, self.blocker().unwrap_or("等待模型就绪"))
+    }
+
     pub fn request_stream(&mut self, source: u32) -> Value {
         self.source_name.clear();
         self.source = source;
@@ -1174,6 +1185,14 @@ impl<D: KmBoxDriver> AutomationController<D> {
                 return Some(update);
             }
             "model" if event["model"] == self.model => {
+                if event["unloaded"] == true {
+                    if self.armed() || self.real_requested() {
+                        return Some(self.unload_model(self.model));
+                    }
+                    self.model_ready = false;
+                    self.frame = None;
+                    return self.refresh_readiness();
+                }
                 self.model_ready = event.get("error").is_none() && event["provider"].is_string();
                 if !self.model_ready {
                     let update = self.stop(AutomationState::Fault, "模型故障");
@@ -1465,6 +1484,7 @@ mod tracking_tests {
             "switch_confirm_frames":2,
             "gain_x":1.0,
             "gain_y":1.0,
+            "tracking_gain":[1.0,1.0],
             "smooth_half_life_ms":12.0,
             "motion":{"algorithm":"pd","transition_px":12,"slow_radius_px":40,"adaptive":true,
                 "derivative_ms":[16,16],"acquisition_gain":2.0}
@@ -1476,14 +1496,14 @@ mod tracking_tests {
                 .select_with_motion(&profile, &mut lock, &mut smoothing, true, None).unwrap()
         };
         let snap = select(1, 500.0);
-        assert_eq!(snap.control_phase, Some(MotionPhase::Acquisition));
+        assert!(matches!(snap.control_phase, Some(MotionPhase::Acquisition)));
         assert_eq!(snap.relative, [360, 0]);
 
         // After the snap shifts the target onto the crosshair, Tracker assigns a new ID.
         // Instant lock must immediately hand off to fine tracking without a lost_wait stall.
         let settled = select(2, 324.0);
         assert_ne!(settled.track_id, snap.track_id);
-        assert_eq!(settled.control_phase, Some(MotionPhase::Tracking));
+        assert!(matches!(settled.control_phase, Some(MotionPhase::Tracking)));
         assert!(settled.relative[0] >= 0 && settled.relative[0] <= KMBOX_AXIS_LIMIT);
     }
 }

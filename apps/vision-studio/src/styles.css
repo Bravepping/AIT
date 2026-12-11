@@ -252,6 +252,17 @@ h3 { margin: 0; font-size: 13px; font-weight: 650; color: var(--text); }
 .cockpit-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(330px, 410px); gap: 14px; align-items: stretch; }
 .cockpit-left, .cockpit-right, .column-stack { display: grid; gap: 14px; align-content: start; min-width: 0; }
 .stack { display: grid; gap: 10px; min-width: 0; }
+.anchor-quick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dynamic-range-row {
+  display: grid;
+  gap: 8px;
+}
 .field-narrow { max-width: 320px; }
 .align-end-check { align-self: end; min-height: 34px; }
 .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
